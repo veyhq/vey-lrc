@@ -8,7 +8,7 @@ on:
 jobs:
   rust:
     if: github.server_url != 'https://github.com'
-    runs-on: ubuntu-latest
+    runs-on: linux-1
     container: node:22-bookworm
     steps:
       - name: Checkout via LAN Forgejo URL
@@ -26,7 +26,7 @@ jobs:
   sync-to-github:
     needs: [rust]
     if: github.server_url != 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: linux-1
     container: node:22-bookworm
     steps:
       - name: Checkout full history via LAN Forgejo URL
