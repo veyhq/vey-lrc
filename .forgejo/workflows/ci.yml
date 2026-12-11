@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# Queue rule: NEVER run builds in parallel/async on the Forgejo server
+# (single host, low RAM). cancel-in-progress: false => runs wait in queue.
+concurrency:
+  group: vey-forgejo-build-queue
+  cancel-in-progress: false
+
 jobs:
   rust:
     if: github.server_url != 'https://github.com'
