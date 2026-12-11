@@ -1,0 +1,36 @@
+name: Forgejo CI -> GitHub
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    container: node:22-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: cargo fmt -- --check
+      - run: cargo test --locked
+      - run: cargo check --example lyrics_search --locked
+  sync-to-github:
+    needs: [rust]
+    if: github.server_url != 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    container: node:22-bookworm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push verified main to GitHub
+        env:
+          GH_PUSH_TOKEN: ${{ secrets.GH_PUSH_TOKEN }}
+        run: |
+          test -n "$GH_PUSH_TOKEN" || { echo "Missing secrets.GH_PUSH_TOKEN in Forgejo"; exit 1; }
+          git push "https://x-access-token:${GH_PUSH_TOKEN}@github.com/veyhq/vey-lrc.git" HEAD:refs/heads/main
