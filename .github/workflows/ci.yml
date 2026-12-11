@@ -16,3 +16,17 @@ jobs:
       - run: cargo fmt -- --check
       - run: cargo test --locked
       - run: cargo check --example lyrics_search --locked
+  sync-to-github:
+    needs: [rust]
+    if: github.server_url != 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push verified main to GitHub
+        env:
+          GITHUB_PUSH_TOKEN: ${{ secrets.GITHUB_PUSH_TOKEN }}
+        run: |
+          test -n "$GITHUB_PUSH_TOKEN" || { echo "Missing secrets.GITHUB_PUSH_TOKEN in Forgejo/Gitea"; exit 1; }
+          git push "https://x-access-token:${GITHUB_PUSH_TOKEN}@github.com/veyhq/vey-lrc.git" HEAD:refs/heads/main
