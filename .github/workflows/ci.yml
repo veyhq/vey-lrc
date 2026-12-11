@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 0
       - name: Push verified main to GitHub
         env:
-          GITHUB_PUSH_TOKEN: ${{ secrets.GITHUB_PUSH_TOKEN }}
+          GH_PUSH_TOKEN: ${{ secrets.GH_PUSH_TOKEN }}
         run: |
-          test -n "$GITHUB_PUSH_TOKEN" || { echo "Missing secrets.GITHUB_PUSH_TOKEN in Forgejo/Gitea"; exit 1; }
-          git push "https://x-access-token:${GITHUB_PUSH_TOKEN}@github.com/veyhq/vey-lrc.git" HEAD:refs/heads/main
+          test -n "$GH_PUSH_TOKEN" || { echo "Missing secrets.GH_PUSH_TOKEN in Forgejo"; exit 1; }
+          git push "https://x-access-token:${GH_PUSH_TOKEN}@github.com/veyhq/vey-lrc.git" HEAD:refs/heads/main
