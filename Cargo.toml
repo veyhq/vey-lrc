@@ -3,4 +3,16 @@ name = "vey-lrc"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "vey_lrc"
+path = "src/lib.rs"
+
 [dependencies]
+base64 = "0.22"
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+roxmltree = "0.20"
+regex = "1"
