@@ -1,5 +1,5 @@
 use base64::Engine;
-use flate2::read::ZlibDecoder;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use regex::Regex;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ static QRC_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\[(\d+),(\d+)\](.*)$").unwrap());
 static QRC_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\((\d+),(\d+)(?:,\d+)?\)").unwrap());
+static KRC_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(\d+),(\d+)(?:,\d+)?>").unwrap());
 static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").unwrap());
 static HTML_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<!--.*?-->").unwrap());
 static YT_VIDEO_ID: LazyLock<Regex> =
@@ -169,6 +170,10 @@ pub fn provider_catalog() -> Value {
         {"id":"lrclib","priority_weight":9000000,"origin":"https://lrclib.net/api/get, /api/get/{id}, and /api/search","formats":["Lyricsfile YAML (word-sync converted to TTML)","LRC","plain"],"auth":"None","rate_limit":"~45-90 req/min anonymous; identify client via User-Agent and honor Retry-After","license":"Server source is MIT; this does not grant rights to user-submitted lyrics"},
         {"id":"kugou","priority_weight":6000000,"origin":"https://mobileservice.kugou.com/api/v3/search/song and https://lyrics.kugou.com/search,/download","formats":["LRC returned by public download endpoint; word timing if source provides ELRC"],"auth":"None","rate_limit":"No public quota verified; sequential low-volume requests","license":"Kugou terms/source rights apply; no blanket redistribution or training grant"},
         {"id":"azlyrics","priority_weight":1000000,"origin":"https://www.azlyrics.com/","formats":["HTML/plain lyrics"],"auth":"None (standalone /api/v1/azlyrics route; refuses CAPTCHA bypass)","rate_limit":"No public quota; automated access may be restricted","license":"Copyrighted lyrics; redistribution/training rights not granted"},
+        {"id":"apple music","priority_weight":16000000,"origin":"https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{id}/syllable-lyrics (fallback /lyrics), web token scraped from music.apple.com; keyless fallback AMLL TTML Database am-lyrics/{appleId}.ttml","formats":["TTML with syllable/word timing (extend=ttmlLocalizations)"],"auth":"Web-player dev token scraped from music.apple.com for search; amp lyrics endpoints require a subscriber media-user-token via VEY_APPLE_MUSIC_USER_TOKEN (404 without it) — AMLL fallback needs no token","rate_limit":"No published numeric quota verified; token cached in-process, single lyrics fetch per lookup","license":"Apple Music terms apply (AMLL files CC0); no redistribution or ML training grant verified"},
+        {"id":"spotify","priority_weight":14000000,"origin":"https://raw.githubusercontent.com/amll-dev/amll-ttml-db/refs/heads/main/spotify-lyrics/{spotifyId}.ttml","formats":["TTML word-timed (community AMLL database, CC0)"],"auth":"None (keyless); direct Spotify color-lyrics requires an account token and is not used","rate_limit":"GitHub rawusercontent fair-use; single fetch per lookup, only when query carries a Spotify id","license":"AMLL files CC0; Spotify/Musixmatch lyric rights remain with rights holders"},
+        {"id":"deezer","priority_weight":5000000,"origin":"https://api.deezer.com/search/track (public search) + https://pipe.deezer.com/api GraphQL GetLyrics (LyricsPlus port)","formats":["word-by-word ms timings, synchronized lines, plain text"],"auth":"Lyrics GraphQL requires a JWT renewed from an arl/refresh-token cookie in VEY_DEEZER_ARL; silent no-op without it","rate_limit":"Public search quota unverified; low volume only","license":"Deezer terms apply; per-track licence/copyright metadata retained"},
+        {"id":"lyrics.ovh","priority_weight":2000000,"origin":"https://api.lyrics.ovh/v1/{artist}/{title}","formats":["plain text only"],"auth":"None (public read-only API)","rate_limit":"No published numeric quota verified; single request per lookup, title/artist providers wave only","license":"Aggregated community/Musixmatch text; no redistribution or ML training grant verified"},
         {"id":"binilink","origin":"https://link.binimum.org/api/v1/","formats":[],"auth":"None","purpose":"Track-ID/ISRC linking; not a lyrics provider"}
     ]})
 }
@@ -178,6 +183,7 @@ const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Appl
 pub fn http_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(3))
         .user_agent(BROWSER_USER_AGENT)
         .build()
         .map_err(|e| e.to_string())
@@ -186,6 +192,7 @@ pub fn http_client() -> Result<Client, String> {
 pub fn fast_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(3))
+        .connect_timeout(Duration::from_secs(2))
         .user_agent(BROWSER_USER_AGENT)
         .build()
         .map_err(|e| e.to_string())
@@ -314,6 +321,979 @@ pub async fn fetch_azlyrics(
         }
     }
     Ok(items)
+}
+
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Plain-text fallback via the public lyrics.ovh API
+/// (`GET https://api.lyrics.ovh/v1/{artist}/{title}`). One keyless request;
+/// unknown tracks answer 404, which `get_json` surfaces as `Value::Null`.
+pub async fn fetch_lyricsovh(
+    client: &Client,
+    query: &LyricsQuery,
+) -> Result<Vec<Alternative>, ProviderError> {
+    if query.title.trim().is_empty() || query.artist.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let title = strip_parens(&query.title);
+    let title = title.trim();
+    let artist = primary_artist(&query.artist);
+    let artist = artist.trim();
+    if title.is_empty() || artist.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!(
+        "https://api.lyrics.ovh/v1/{}/{}",
+        encode_path_segment(artist),
+        encode_path_segment(title)
+    );
+    let body = get_json(client.get(&url), "lyrics.ovh").await?;
+    let Some(raw) = body["lyrics"].as_str().filter(|s| !s.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut items = one(
+        "lyrics.ovh",
+        raw,
+        Some(query.title.as_str()),
+        Some(query.artist.as_str()),
+        query.album.as_deref(),
+    );
+    for item in &mut items {
+        item.source_url = url.clone();
+    }
+    Ok(items)
+}
+
+// ─── Apple Music (amp-api) ────────────────────────────────────────────────
+// Flow ported from LyricsPlus (Apache-2.0): scrape the music.apple.com web
+// player token, resolve the song via catalog search / ISRC / Apple id, then
+// fetch `syllable-lyrics` TTML. The lyrics endpoints require a subscriber
+// media-user-token: set `VEY_APPLE_MUSIC_USER_TOKEN` (the `media-user-token`
+// value from a signed-in music.apple.com session) for timed lyrics. The
+// scraped web token alone resolves search metadata, but Apple answers 404
+// for lyrics without a user token — that maps to an empty result, never an
+// error (same contract as LyricsPlus account rotation exhaustion).
+
+const APPLE_STOREFRONT: &str = "us";
+const APPLE_AMP_BASE: &str = "https://amp-api.music.apple.com/v1";
+const APPLE_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+static APPLE_SCRIPT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"/assets/index[^"'\s]+\.js"#).unwrap());
+static APPLE_JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#).unwrap()
+});
+
+struct AppleTokenState {
+    token: Option<String>,
+    expires_at: Option<Instant>,
+    fail_until: Option<Instant>,
+}
+
+static APPLE_TOKEN_STATE: LazyLock<Mutex<AppleTokenState>> = LazyLock::new(|| {
+    Mutex::new(AppleTokenState {
+        token: None,
+        expires_at: None,
+        fail_until: None,
+    })
+});
+
+fn jwt_json_part(token: &str, part: usize) -> Option<Value> {
+    let segment = token.split('.').nth(part)?;
+    let mut padded = segment.to_owned();
+    while padded.len() % 4 != 0 {
+        padded.push('=');
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE
+        .decode(padded.as_bytes())
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn jwt_kid(token: &str) -> Option<String> {
+    jwt_json_part(token, 0).and_then(|v| v.get("kid").and_then(Value::as_str).map(str::to_owned))
+}
+
+/// Cached-until instant derived from the JWT `exp` claim (2 min early), or
+/// `None` when the claim is missing/unparseable.
+fn jwt_expiry(token: &str) -> Option<Instant> {
+    let exp = jwt_json_part(token, 1)?.get("exp")?.as_u64()?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if exp <= now_unix + 120 {
+        return None;
+    }
+    Some(Instant::now() + Duration::from_secs(exp - now_unix - 120))
+}
+
+async fn fetch_text_capped(client: &Client, url: &str, cap: usize) -> Option<String> {
+    let mut response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > cap {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Scrape the web-player JWT from the music.apple.com index bundle and pick
+/// the `WebPlayKid` token (falling back to the first live JWT), mirroring
+/// LyricsPlus `getWebToken`.
+async fn apple_scrape_token(client: &Client) -> Option<(String, Option<Instant>)> {
+    let html = fetch_text_capped(client, "https://music.apple.com/", 4_000_000).await?;
+    let script_path = APPLE_SCRIPT_RE.find(&html)?.as_str().to_owned();
+    let js = fetch_text_capped(
+        client,
+        &format!("https://music.apple.com{script_path}"),
+        8_000_000,
+    )
+    .await?;
+    let mut fallback: Option<String> = None;
+    for matched in APPLE_JWT_RE.find_iter(&js) {
+        let candidate = matched.as_str();
+        let expiry = jwt_expiry(candidate);
+        if jwt_kid(candidate).as_deref() == Some("WebPlayKid") {
+            if expiry.is_some() {
+                return Some((candidate.to_owned(), expiry));
+            }
+            if fallback.is_none() {
+                fallback = Some(candidate.to_owned());
+            }
+        } else if fallback.is_none() && expiry.is_some() {
+            fallback = Some(candidate.to_owned());
+        }
+    }
+    fallback.map(|tok| {
+        let expiry = jwt_expiry(&tok);
+        (tok, expiry)
+    })
+}
+
+async fn apple_web_token(client: &Client) -> Option<String> {
+    let mut guard = APPLE_TOKEN_STATE.lock().await;
+    if let Some(token) = guard.token.clone()
+        && guard
+            .expires_at
+            .is_some_and(|expires| Instant::now() < expires)
+    {
+        return Some(token);
+    }
+    if guard.fail_until.is_some_and(|until| Instant::now() < until) {
+        return None;
+    }
+    match apple_scrape_token(client).await {
+        Some((token, expiry)) => {
+            guard.token = Some(token.clone());
+            guard.expires_at = expiry;
+            guard.fail_until = None;
+            Some(token)
+        }
+        None => {
+            guard.fail_until = Some(Instant::now() + Duration::from_secs(30));
+            None
+        }
+    }
+}
+
+fn apple_user_token() -> Option<String> {
+    std::env::var("VEY_APPLE_MUSIC_USER_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn apple_request(client: &Client, url: String, token: &str) -> reqwest::RequestBuilder {
+    let mut request = client
+        .get(url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", APPLE_WEB_UA)
+        .header("Accept", "application/json")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Origin", "https://music.apple.com")
+        .header("Referer", "https://music.apple.com/");
+    if let Some(user_token) = apple_user_token() {
+        request = request
+            .header("music-user-token", &user_token)
+            .header("media-user-token", &user_token);
+    }
+    request
+}
+
+async fn apple_get_json(client: &Client, token: &str, url: String) -> Result<Value, ProviderError> {
+    let response = send_retry(apple_request(client, url, token), "apple music").await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(Value::Null);
+    }
+    if !response.status().is_success() {
+        return Err(provider_error(
+            "apple music",
+            format!("HTTP {}", response.status()),
+        ));
+    }
+    let body = bounded_body(response, "apple music").await?;
+    serde_json::from_slice(&body).map_err(|e| provider_error("apple music", e))
+}
+
+fn apple_song_has_lyrics(song: &Value) -> bool {
+    // LyricsPlus `songHasLyrics`: missing flag counts as having lyrics.
+    song["attributes"]["hasLyrics"].as_bool().unwrap_or(true)
+}
+
+/// Best catalog match for the query: identity-title equality and artist
+/// corroboration required, ranked by lyrics availability, then duration
+/// closeness (same policy as the LRCLib search matcher).
+fn apple_best_match(songs: &[Value], query: &LyricsQuery) -> Option<Value> {
+    let wanted_title = normalize_folded(&identity_title(&query.title));
+    let wanted_artist = normalize_folded(&query.artist);
+    let p_artist = normalize_folded(primary_artist(&query.artist));
+    let wanted_ms = query.duration_ms.map(|d| d as f64);
+    let mut ranked: Vec<(u8, u64, Value)> = songs
+        .iter()
+        .filter(|song| {
+            let attrs = &song["attributes"];
+            let title_ok = attrs["name"].as_str().is_some_and(|s| {
+                !wanted_title.is_empty() && normalize_folded(&identity_title(s)) == wanted_title
+            });
+            // Prefix (not substring) containment, matching
+            // `alternative_matches_track`: "Other Artist" must not pass
+            // for wanted "Artist", while "Artist & Friends" may.
+            let artist_ok = attrs["artistName"].as_str().is_some_and(|s| {
+                let norm = normalize_folded(s);
+                let prefix_match = |a: &str, b: &str| {
+                    !a.is_empty()
+                        && !b.is_empty()
+                        && (a == b || a.starts_with(b) || b.starts_with(a))
+                };
+                prefix_match(&norm, &wanted_artist) || prefix_match(&norm, &p_artist)
+            });
+            title_ok && artist_ok
+        })
+        .map(|song| {
+            let duration_diff = match (wanted_ms, song["attributes"]["durationInMillis"].as_f64()) {
+                (Some(target), Some(ms)) => (ms - target).abs(),
+                _ => 0.0,
+            };
+            (
+                u8::from(!apple_song_has_lyrics(song)),
+                (duration_diff / 1000.0) as u64,
+                song.clone(),
+            )
+        })
+        .collect();
+    ranked.sort_by_key(|(no_lyrics, diff_secs, _)| (*no_lyrics, *diff_secs));
+    ranked.into_iter().next().map(|(_, _, song)| song)
+}
+
+fn apple_ttml_from_payload(body: &Value) -> Option<String> {
+    let attrs = &body["data"][0]["attributes"];
+    let ttml = attrs["ttml"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            attrs["ttmlLocalizations"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    ttml.contains("<tt").then(|| ttml.to_owned())
+}
+
+/// Resolve the best lyrics-enabled Apple song for the query: direct Apple id,
+/// then ISRC, then catalog search spellings (LyricsPlus resolution order).
+async fn apple_resolve_song(client: &Client, token: &str, query: &LyricsQuery) -> Option<Value> {
+    let mut fallback: Option<Value> = None;
+    if let Some(id) = query
+        .apple_music_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let url = format!("{APPLE_AMP_BASE}/catalog/{APPLE_STOREFRONT}/songs/{id}");
+        if let Ok(body) = apple_get_json(client, token, url).await
+            && let Some(song) = body["data"].as_array().and_then(|a| a.first()).cloned()
+        {
+            if apple_song_has_lyrics(&song) {
+                return Some(song);
+            }
+            fallback = Some(song);
+        }
+    }
+    if let Some(isrc) = query.isrc.as_deref().filter(|s| valid_isrc(s)) {
+        let url = format!("{APPLE_AMP_BASE}/catalog/{APPLE_STOREFRONT}/songs?filter[isrc]={isrc}");
+        if let Ok(body) = apple_get_json(client, token, url).await
+            && let Some(songs) = body["data"].as_array()
+        {
+            let picked = songs
+                .iter()
+                .find(|song| apple_song_has_lyrics(song))
+                .or_else(|| songs.first());
+            if let Some(song) = picked {
+                if apple_song_has_lyrics(song) {
+                    return Some(song.clone());
+                }
+                fallback = fallback.or_else(|| Some(song.clone()));
+            }
+        }
+    }
+    if !query.title.trim().is_empty() && !query.artist.trim().is_empty() {
+        let primary = primary_artist(&query.artist);
+        let mut terms: Vec<String> = Vec::new();
+        for term in [
+            format!("{} {}", query.title.trim(), query.artist.trim()),
+            format!("{} {}", query.artist.trim(), query.title.trim()),
+            format!("{} {}", query.title.trim(), primary.trim()),
+            query.title.trim().to_owned(),
+        ] {
+            if !term.trim().is_empty() && !terms.contains(&term) {
+                terms.push(term);
+            }
+        }
+        for term in terms.into_iter().take(3) {
+            let url = format!(
+                "{APPLE_AMP_BASE}/catalog/{APPLE_STOREFRONT}/search?types=songs&limit=25&term={}",
+                encode_path_segment(&term).replace("%20", "+")
+            );
+            let Ok(body) = apple_get_json(client, token, url).await else {
+                continue;
+            };
+            let Some(songs) = body["results"]["songs"]["data"].as_array() else {
+                continue;
+            };
+            if let Some(best) = apple_best_match(songs, query) {
+                if apple_song_has_lyrics(&best) {
+                    return Some(best);
+                }
+                fallback = fallback.or(Some(best));
+            }
+        }
+    }
+    fallback
+}
+
+async fn apple_fetch_ttml(
+    client: &Client,
+    token: &str,
+    song_id: &str,
+) -> Result<Option<String>, ProviderError> {
+    for endpoint in ["syllable-lyrics", "lyrics"] {
+        let url = format!("{APPLE_AMP_BASE}/catalog/{APPLE_STOREFRONT}/songs/{song_id}/{endpoint}");
+        let request = apple_request(client, url, token).query(&[
+            ("l[lyrics]", "en-US"),
+            ("extend", "ttmlLocalizations"),
+            ("l[script]", "en-Latn"),
+        ]);
+        let response = send_retry(request, "apple music").await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(provider_error(
+                "apple music",
+                format!("{endpoint} HTTP {}", response.status()),
+            ));
+        }
+        let body = bounded_body(response, "apple music").await?;
+        let parsed: Value =
+            serde_json::from_slice(&body).map_err(|e| provider_error("apple music", e))?;
+        if let Some(ttml) = apple_ttml_from_payload(&parsed) {
+            return Ok(Some(ttml));
+        }
+    }
+    Ok(None)
+}
+
+fn apple_alternatives(
+    ttml: &str,
+    song: Option<&Value>,
+    song_id: &str,
+    query: &LyricsQuery,
+    source_url: String,
+    aggregator: Option<&str>,
+) -> Vec<Alternative> {
+    let attrs = song.map(|s| &s["attributes"]);
+    let title = attrs
+        .and_then(|a| a["name"].as_str())
+        .unwrap_or(&query.title);
+    let artist = attrs
+        .and_then(|a| a["artistName"].as_str())
+        .unwrap_or(&query.artist);
+    let album = attrs
+        .and_then(|a| a["albumName"].as_str())
+        .or(query.album.as_deref());
+    let mut items = one("apple music", ttml, Some(title), Some(artist), album);
+    for item in &mut items {
+        item.source_url = source_url.clone();
+        item.metadata
+            .insert("apple_music_id".into(), Value::String(song_id.to_owned()));
+        if let Some(agg) = aggregator {
+            item.metadata
+                .insert("aggregator".into(), Value::String(agg.to_owned()));
+        }
+        if let Some(isrc) = attrs
+            .and_then(|a| a["isrc"].as_str().filter(|s| valid_isrc(s)))
+            .or_else(|| query.isrc.as_deref().filter(|s| valid_isrc(s)))
+        {
+            item.metadata
+                .insert("isrc".into(), Value::String(isrc.to_owned()));
+        }
+        if let Some(dur) = attrs.and_then(|a| a["durationInMillis"].as_u64()) {
+            item.metadata.insert("duration_ms".into(), Value::from(dur));
+        }
+    }
+    items
+}
+
+/// Real Apple Music timed lyrics (syllable TTML, parsed by the normal TTML
+/// parser). Two keyless/subscriber paths, in order:
+/// 1. amp-api `syllable-lyrics` — only attempted with a subscriber
+///    `VEY_APPLE_MUSIC_USER_TOKEN` (Apple 404s the lyrics endpoints for the
+///    anonymous web token; verified live).
+/// 2. AMLL TTML Database (`am-lyrics/{appleId}.ttml`, CC0 community TTML) —
+///    no token of any kind; the Apple id comes from the scraped-token
+///    catalog resolution above or from `query.apple_music_id`.
+pub async fn fetch_apple_music(
+    client: &Client,
+    query: &LyricsQuery,
+) -> Result<Vec<Alternative>, ProviderError> {
+    let has_identity = query
+        .apple_music_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || query.isrc.as_deref().is_some_and(valid_isrc)
+        || (!query.title.trim().is_empty() && !query.artist.trim().is_empty());
+    if !has_identity {
+        return Ok(Vec::new());
+    }
+    let token = apple_web_token(client).await;
+    let song = match &token {
+        Some(tok) => apple_resolve_song(client, tok, query).await,
+        None => None,
+    };
+    let song_id = song
+        .as_ref()
+        .and_then(|s| {
+            s["id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            query
+                .apple_music_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        });
+    let Some(song_id) = song_id else {
+        return Ok(Vec::new());
+    };
+    // Path 1: direct amp-api TTML (subscriber token required by Apple).
+    if apple_user_token().is_some()
+        && let Some(tok) = &token
+        && let Some(ttml) = apple_fetch_ttml(client, tok, &song_id).await?
+    {
+        let source_url = song
+            .as_ref()
+            .and_then(|s| {
+                s["attributes"]["url"]
+                    .as_str()
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| format!("https://music.apple.com/us/song/{song_id}"));
+        return Ok(apple_alternatives(
+            &ttml,
+            song.as_ref(),
+            &song_id,
+            query,
+            source_url,
+            None,
+        ));
+    }
+    // Path 2: keyless AMLL TTML Database by Apple Music id.
+    if let Some(ttml) = fetch_amll_ttml(client, "am-lyrics", &song_id).await {
+        let source_url = amll_ttml_url("am-lyrics", &song_id);
+        return Ok(apple_alternatives(
+            &ttml,
+            song.as_ref(),
+            &song_id,
+            query,
+            source_url,
+            Some("amll-ttml-db"),
+        ));
+    }
+    Ok(Vec::new())
+}
+
+// ─── AMLL TTML Database (keyless community TTML by platform id) ──────────
+// https://github.com/amll-dev/amll-ttml-db (CC0): word-timed TTML files
+// addressed by platform track id under raw.githubusercontent.com.
+
+const AMLL_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/refs/heads/main";
+
+fn amll_ttml_url(folder: &str, id: &str) -> String {
+    format!("{AMLL_RAW_BASE}/{folder}/{}.ttml", encode_path_segment(id))
+}
+
+async fn fetch_amll_ttml(client: &Client, folder: &str, id: &str) -> Option<String> {
+    let url = amll_ttml_url(folder, id);
+    let response = send_retry(client.get(&url), "amll").await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = bounded_body(response, "amll").await.ok()?;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    text.contains("<tt").then_some(text)
+}
+
+/// Spotify timed lyrics via the AMLL TTML Database (`spotify-lyrics/{id}`).
+/// Direct Spotify color-lyrics requires an account token (LyricsPlus uses a
+/// `sp_dc` cookie + TOTP flow; anonymous tokens are rejected, verified
+/// live), so the keyless source is the community TTML indexed by Spotify id.
+/// Resolves only when the query carries a Spotify id (track_url/context).
+pub async fn fetch_spotify(
+    client: &Client,
+    query: &LyricsQuery,
+) -> Result<Vec<Alternative>, ProviderError> {
+    let Some(id) = query
+        .spotify_id
+        .as_deref()
+        .filter(|s| s.len() == 22 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(ttml) = fetch_amll_ttml(client, "spotify-lyrics", id).await else {
+        return Ok(Vec::new());
+    };
+    let mut items = one(
+        "spotify",
+        &ttml,
+        Some(&query.title),
+        Some(&query.artist),
+        query.album.as_deref(),
+    );
+    for item in &mut items {
+        item.source_url = format!("https://open.spotify.com/track/{id}");
+        item.metadata
+            .insert("spotify_id".into(), Value::String(id.to_owned()));
+        item.metadata
+            .insert("aggregator".into(), Value::String("amll-ttml-db".into()));
+    }
+    Ok(items)
+}
+
+// ─── Deezer (LyricsPlus port, env-gated like their account model) ────────
+// Public search (api.deezer.com) is keyless; the pipe GraphQL lyrics query
+// needs a JWT renewed from an `arl` / `refresh-token` cookie supplied via
+// `VEY_DEEZER_ARL`. Without it this provider is a silent no-op.
+
+const DEEZER_GRAPHQL_QUERY: &str = r#"query GetLyrics($trackId: String!) {
+  track(trackId: $trackId) {
+    id
+    lyrics {
+      id
+      text
+      ...SynchronizedWordByWordLines
+      ...SynchronizedLines
+      licence
+      copyright
+      writers
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment SynchronizedWordByWordLines on Lyrics {
+  id
+  synchronizedWordByWordLines {
+    start
+    end
+    words {
+      start
+      end
+      word
+      __typename
+    }
+    __typename
+  }
+  __typename
+}
+
+fragment SynchronizedLines on Lyrics {
+  id
+  synchronizedLines {
+    lrcTimestamp
+    line
+    lineTranslated
+    milliseconds
+    duration
+    __typename
+  }
+  __typename
+}"#;
+
+const DEEZER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
+
+struct DeezerTokenState {
+    jwt: Option<String>,
+    expires_at: Option<Instant>,
+    fail_until: Option<Instant>,
+}
+
+static DEEZER_TOKEN_STATE: LazyLock<Mutex<DeezerTokenState>> = LazyLock::new(|| {
+    Mutex::new(DeezerTokenState {
+        jwt: None,
+        expires_at: None,
+        fail_until: None,
+    })
+});
+
+fn deezer_env_cookie() -> Option<String> {
+    let raw = std::env::var("VEY_DEEZER_ARL").ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(token) = raw.strip_prefix("refresh-token=") {
+        let token = token.trim();
+        return (!token.is_empty()).then(|| format!("refresh-token={token}"));
+    }
+    let token = raw.strip_prefix("arl=").unwrap_or(raw).trim();
+    (!token.is_empty()).then(|| format!("arl={token}"))
+}
+
+async fn deezer_jwt(client: &Client) -> Option<String> {
+    let cookie = deezer_env_cookie()?;
+    let mut guard = DEEZER_TOKEN_STATE.lock().await;
+    if let Some(jwt) = guard.jwt.clone()
+        && guard
+            .expires_at
+            .is_some_and(|expires| Instant::now() < expires)
+    {
+        return Some(jwt);
+    }
+    if guard.fail_until.is_some_and(|until| Instant::now() < until) {
+        return None;
+    }
+    let renewed = async {
+        let response = client
+            .post("https://auth.deezer.com/login/renew?jo=p&rto=c&i=c")
+            .header("User-Agent", DEEZER_USER_AGENT)
+            .header("Content-Type", "application/json")
+            .header("Accept", "*/*")
+            .header("Cookie", &cookie)
+            .body("{}")
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = bounded_body(response, "deezer").await.ok()?;
+        let parsed: Value = serde_json::from_slice(&body).ok()?;
+        parsed["jwt"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+    .await;
+    match renewed {
+        Some(jwt) => {
+            guard.expires_at = Some(
+                jwt_expiry(&jwt).unwrap_or_else(|| Instant::now() + Duration::from_secs(50 * 60)),
+            );
+            guard.jwt = Some(jwt.clone());
+            guard.fail_until = None;
+            Some(jwt)
+        }
+        None => {
+            guard.fail_until = Some(Instant::now() + Duration::from_secs(20));
+            None
+        }
+    }
+}
+
+fn deezer_best_match(tracks: &[Value], query: &LyricsQuery) -> Option<Value> {
+    let wanted_title = normalize_folded(&identity_title(&query.title));
+    let wanted_artist = normalize_folded(&query.artist);
+    let p_artist = normalize_folded(primary_artist(&query.artist));
+    let wanted_secs = query.duration_ms.map(|d| (d as f64) / 1000.0);
+    let prefix_match = |a: &str, b: &str| {
+        !a.is_empty() && !b.is_empty() && (a == b || a.starts_with(b) || b.starts_with(a))
+    };
+    let mut ranked: Vec<(u64, Value)> = tracks
+        .iter()
+        .filter(|track| {
+            let title_ok = track["title"].as_str().is_some_and(|s| {
+                !wanted_title.is_empty() && normalize_folded(&identity_title(s)) == wanted_title
+            });
+            let artist_ok = track["artist"]["name"].as_str().is_some_and(|s| {
+                let norm = normalize_folded(s);
+                prefix_match(&norm, &wanted_artist) || prefix_match(&norm, &p_artist)
+            });
+            title_ok && artist_ok
+        })
+        .map(|track| {
+            let diff = match (wanted_secs, track["duration"].as_f64()) {
+                (Some(target), Some(secs)) => (secs - target).abs(),
+                _ => 0.0,
+            };
+            (diff as u64, track.clone())
+        })
+        .collect();
+    ranked.sort_by_key(|(diff, _)| *diff);
+    ranked.into_iter().next().map(|(_, track)| track)
+}
+
+/// Parse Deezer GraphQL `track.lyrics` into timed lines (word-by-word >
+/// synchronized lines > plain text; millisecond ints), mirroring
+/// LyricsPlus `NormalizeDeezerLyrics`.
+fn parse_deezer_lyrics(
+    lyrics: &Value,
+    title: Option<&str>,
+    artist: Option<&str>,
+    album: Option<&str>,
+) -> Option<(ParsedLyrics, &'static str)> {
+    let ms = |v: &Value| v.as_f64().map(|f| f.round() as u64);
+    let mut lines: Vec<LyricLine> = Vec::new();
+    let mut sync_type = "plain";
+    if let Some(word_lines) = lyrics["synchronizedWordByWordLines"].as_array() {
+        for line in word_lines {
+            let words: Vec<LyricWord> = line["words"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .filter_map(|(i, w)| {
+                            let text = w["word"].as_str()?;
+                            let start = ms(&w["start"]).unwrap_or(0);
+                            let end = ms(&w["end"]);
+                            let text = if i + 1 < arr.len() {
+                                format!("{text} ")
+                            } else {
+                                text.to_owned()
+                            };
+                            Some(LyricWord {
+                                start_ms: start,
+                                end_ms: end,
+                                speaker: None,
+                                is_background: false,
+                                text,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let text: String = words.iter().map(|w| w.text.as_str()).collect();
+            if text.trim().is_empty() {
+                continue;
+            }
+            lines.push(LyricLine {
+                start_ms: ms(&line["start"]),
+                end_ms: ms(&line["end"]),
+                speaker: None,
+                is_background: false,
+                text,
+                words,
+            });
+        }
+        if !lines.is_empty() {
+            sync_type = "wordsync";
+        }
+    }
+    if lines.is_empty()
+        && let Some(synced) = lyrics["synchronizedLines"].as_array()
+    {
+        for line in synced {
+            let text = line["line"].as_str().unwrap_or_default().trim();
+            if text.is_empty() {
+                continue;
+            }
+            let start = ms(&line["milliseconds"]);
+            lines.push(LyricLine {
+                start_ms: start,
+                end_ms: start.zip(ms(&line["duration"])).map(|(s, d)| s + d),
+                speaker: None,
+                is_background: false,
+                text: text.to_owned(),
+                words: Vec::new(),
+            });
+        }
+        if !lines.is_empty() {
+            sync_type = "synced";
+        }
+    }
+    if lines.is_empty()
+        && let Some(text) = lyrics["text"].as_str().filter(|s| !s.trim().is_empty())
+    {
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if !line.trim().is_empty() {
+                lines.push(LyricLine {
+                    start_ms: None,
+                    end_ms: None,
+                    speaker: None,
+                    is_background: false,
+                    text: line.to_owned(),
+                    words: Vec::new(),
+                });
+            }
+        }
+        sync_type = "plain";
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some((
+        ParsedLyrics {
+            title: title.map(str::to_owned),
+            artist: artist.map(str::to_owned),
+            album: album.map(str::to_owned),
+            lines,
+        },
+        sync_type,
+    ))
+}
+
+/// Deezer timed lyrics via pipe GraphQL (LyricsPlus port). Keyless search
+/// resolves the track; lyrics require `VEY_DEEZER_ARL` (renewed to a JWT).
+/// Without the env credential this is a silent no-op.
+pub async fn fetch_deezer(
+    client: &Client,
+    query: &LyricsQuery,
+) -> Result<Vec<Alternative>, ProviderError> {
+    if deezer_env_cookie().is_none() {
+        return Ok(Vec::new());
+    }
+    if query.title.trim().is_empty() || query.artist.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(jwt) = deezer_jwt(client).await else {
+        return Ok(Vec::new());
+    };
+    let term = format!("{} {}", query.title.trim(), query.artist.trim());
+    let search = get_json(
+        client
+            .get("https://api.deezer.com/search/track")
+            .query(&[("q", term.as_str()), ("limit", "10")]),
+        "deezer",
+    )
+    .await?;
+    let Some(tracks) = search["data"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let Some(track) = deezer_best_match(tracks, query) else {
+        return Ok(Vec::new());
+    };
+    let track_id = track["id"]
+        .as_u64()
+        .map(|n| n.to_string())
+        .or_else(|| track["id"].as_str().map(str::to_owned));
+    let Some(track_id) = track_id.filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let payload = serde_json::json!({
+        "operationName": "GetLyrics",
+        "variables": {"trackId": track_id},
+        "query": DEEZER_GRAPHQL_QUERY,
+    });
+    let response = send_retry(
+        client
+            .post("https://pipe.deezer.com/api")
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "*/*")
+            .header("User-Agent", DEEZER_USER_AGENT)
+            .json(&payload),
+        "deezer",
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(provider_error(
+            "deezer",
+            format!("lyrics HTTP {}", response.status()),
+        ));
+    }
+    let body = bounded_body(response, "deezer").await?;
+    let parsed: Value = serde_json::from_slice(&body).map_err(|e| provider_error("deezer", e))?;
+    if let Some(message) = parsed["errors"][0]["message"].as_str() {
+        let lowered = message.to_ascii_lowercase();
+        if lowered.contains("token") || lowered.contains("unauthorized") {
+            let mut guard = DEEZER_TOKEN_STATE.lock().await;
+            guard.jwt = None;
+            guard.expires_at = None;
+            return Ok(Vec::new());
+        }
+        return Err(provider_error("deezer", message.to_owned()));
+    }
+    let lyrics = &parsed["data"]["track"]["lyrics"];
+    let title = track["title"].as_str().unwrap_or(&query.title);
+    let artist = track["artist"]["name"].as_str().unwrap_or(&query.artist);
+    let album = track["album"]["title"].as_str().or(query.album.as_deref());
+    let Some((parsed_lyrics, sync_type)) =
+        parse_deezer_lyrics(lyrics, Some(title), Some(artist), album)
+    else {
+        return Ok(Vec::new());
+    };
+    let ttml = to_ttml(&parsed_lyrics, sync_type, "deezer-graphql");
+    let mut item = Alternative {
+        provider: "deezer",
+        source_url: track["link"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("https://www.deezer.com/track/{track_id}")),
+        attribution: "deezer",
+        license: license_for("deezer"),
+        sync_type,
+        priority: 0,
+        format: "ttml",
+        ttml,
+        raw: lyrics.to_string(),
+        lyrics: Some(parsed_lyrics),
+        metadata: BTreeMap::new(),
+    };
+    item.metadata
+        .insert("deezer_id".into(), Value::String(track_id.clone()));
+    if let Some(isrc) = track["isrc"].as_str().filter(|s| valid_isrc(s)) {
+        item.metadata
+            .insert("isrc".into(), Value::String(isrc.to_owned()));
+    }
+    if let Some(writers) = lyrics["writers"].as_str().filter(|s| !s.trim().is_empty()) {
+        let names: Vec<Value> = writers
+            .split(", ")
+            .map(|w| Value::String(w.trim().to_owned()))
+            .filter(|w| w.as_str().is_some_and(|s| !s.is_empty()))
+            .collect();
+        if !names.is_empty() {
+            item.metadata
+                .insert("songwriters".into(), Value::Array(names));
+        }
+    }
+    if let Some(copyright) = lyrics["copyright"].as_str().filter(|s| !s.is_empty()) {
+        item.metadata
+            .insert("copyright".into(), Value::String(copyright.to_owned()));
+    }
+    item.priority = compute_priority(&item);
+    Ok(vec![item])
 }
 
 fn decode_html(input: &str) -> String {
@@ -599,6 +1579,17 @@ async fn fast_get_json(request: reqwest::RequestBuilder) -> Option<Value> {
     }
     let body = bounded_body(response, "meta").await.ok()?;
     serde_json::from_slice(&body).ok()
+}
+
+/// One Unison `/lyrics` probe by a single identity parameter; returns the
+/// `data` object when the service resolves it.
+async fn unison_data_probe(fast: &Client, params: &[(&str, &str)]) -> Option<Value> {
+    let body = fast_get_json(
+        fast.get("https://unison.betterlyrics.org/lyrics")
+            .query(params),
+    )
+    .await?;
+    body["data"].is_object().then(|| body["data"].clone())
 }
 
 async fn search_youtube_video_id(client: &Client, title: &str, artist: &str) -> Option<String> {
@@ -1325,45 +2316,45 @@ pub async fn resolve_query_context(
         }
     };
     let unison_fut = async {
-        if let Some(v) = query.video_id.as_deref() {
-            let body = fast_get_json(
-                fast.get("https://unison.betterlyrics.org/lyrics")
-                    .query(&[("v", v)]),
-            )
-            .await?;
-            return body["data"].is_object().then(|| body["data"].clone());
-        }
-        if let Some(isrc) = query.isrc.as_deref() {
-            let body = fast_get_json(
-                fast.get("https://unison.betterlyrics.org/lyrics")
-                    .query(&[("isrc", isrc)]),
-            )
-            .await?;
-            if body["data"].is_object() {
-                return Some(body["data"].clone());
+        // Probe every known identity in parallel and keep the first hit in
+        // priority order (video > ISRC > Spotify > title/artist). The old
+        // sequential chain could burn up to four 3 s timeouts back to back
+        // before the provider wave even started.
+        let by_video = async {
+            match query.video_id.as_deref() {
+                Some(v) => unison_data_probe(fast, &[("v", v)]).await,
+                None => None,
             }
-        }
-        if let Some(spotify) = query.spotify_id.as_deref() {
-            let body = fast_get_json(
-                fast.get("https://unison.betterlyrics.org/lyrics")
-                    .query(&[("spotify", spotify)]),
-            )
-            .await?;
-            if body["data"].is_object() {
-                return Some(body["data"].clone());
+        };
+        let by_isrc = async {
+            match query.isrc.as_deref() {
+                Some(v) => unison_data_probe(fast, &[("isrc", v)]).await,
+                None => None,
             }
-        }
-        if !query.title.trim().is_empty() && !query.artist.trim().is_empty() {
-            let body = fast_get_json(fast.get("https://unison.betterlyrics.org/lyrics").query(&[
-                ("song", query.title.as_str()),
-                ("artist", query.artist.as_str()),
-            ]))
-            .await?;
-            if body["data"].is_object() {
-                return Some(body["data"].clone());
+        };
+        let by_spotify = async {
+            match query.spotify_id.as_deref() {
+                Some(v) => unison_data_probe(fast, &[("spotify", v)]).await,
+                None => None,
             }
-        }
-        None
+        };
+        let by_song = async {
+            if !query.title.trim().is_empty() && !query.artist.trim().is_empty() {
+                unison_data_probe(
+                    fast,
+                    &[
+                        ("song", query.title.as_str()),
+                        ("artist", query.artist.as_str()),
+                    ],
+                )
+                .await
+            } else {
+                None
+            }
+        };
+        let (by_video, by_isrc, by_spotify, by_song) =
+            tokio::join!(by_video, by_isrc, by_spotify, by_song);
+        by_video.or(by_isrc).or(by_spotify).or(by_song)
     };
     let yt_oembed_fut = async {
         let video_id = query.video_id.as_deref()?;
@@ -1381,6 +2372,15 @@ pub async fn resolve_query_context(
         query.apple_music_id.as_deref(),
         &query.title,
         &query.artist,
+    );
+    // Snapshot wave-1 inputs so the second pass below only re-runs lookups
+    // whose inputs actually changed (previously iTunes search ran twice with
+    // identical arguments on most queries).
+    let wave1_deferred_identity = query.title.trim().is_empty() || query.artist.trim().is_empty();
+    let wave1_ids = (
+        query.isrc.clone(),
+        query.spotify_id.clone(),
+        query.apple_music_id.clone(),
     );
     let (binilink_meta, lrc_meta, unison_meta, yt_meta, itunes_meta) = tokio::join!(
         binilink_fut,
@@ -1506,20 +2506,24 @@ pub async fn resolve_query_context(
             }
         }
     }
+    let wave1_itunes_none = itunes_meta.is_none();
     if let Some(itunes) = itunes_meta {
         apply_itunes_payload(query, meta, &itunes);
     }
 
+    let ids_changed_in_wave1 = wave1_ids.0 != query.isrc
+        || wave1_ids.1 != query.spotify_id
+        || wave1_ids.2 != query.apple_music_id;
     let need_bini_second_pass = binilink_meta.is_none()
-        && (query.isrc.is_some()
-            || ((query.spotify_id.is_some() || query.apple_music_id.is_some())
-                && (query.spotify_id.is_none()
-                    || query.apple_music_id.is_none()
-                    || query.isrc.is_none())));
+        && ids_changed_in_wave1
+        && (query.isrc.is_some() || query.spotify_id.is_some() || query.apple_music_id.is_some());
     let need_yt_search = query.video_id.is_none()
         && !query.title.trim().is_empty()
         && !query.artist.trim().is_empty();
-    let need_itunes_second_pass = (query.apple_music_id.is_none() || meta.artwork_url.is_none())
+    // Wave 1 already ran the iTunes search whenever title/artist were known;
+    // only re-run it when identity was deferred to wave-1 discoveries.
+    let need_itunes_second_pass = wave1_deferred_identity
+        && wave1_itunes_none
         && !query.title.trim().is_empty()
         && !query.artist.trim().is_empty();
 
@@ -1645,6 +2649,16 @@ fn clean_alternative_metadata(item: &mut Alternative) {
     ] {
         item.metadata.remove(key);
     }
+    if let Some(key_id) = item
+        .metadata
+        .get("submitter")
+        .and_then(|v| v["keyId"].as_str())
+        .map(str::to_owned)
+    {
+        item.metadata
+            .entry("submitter_key_id".into())
+            .or_insert(Value::String(key_id));
+    }
     if let Some(display) = item
         .metadata
         .get("submitter")
@@ -1697,6 +2711,51 @@ fn version_tokens(title: &str) -> std::collections::BTreeSet<String> {
         }
     }
     tokens
+}
+
+/// Title form used only for identity matching: cosmetic bracketed segments
+/// (`(feat. X)`, `(Remastered 2011)`, `(1987)`) and a trailing
+/// ` - Remastered ...` suffix are dropped, while segments carrying other
+/// version tokens (live/remix/acoustic/...) are kept so `version_tokens`
+/// still distinguishes those recordings.
+fn identity_title(title: &str) -> String {
+    let mut base = title;
+    if let Some(idx) = title.rfind(" - ") {
+        let suffix = &title[idx + 3..];
+        let toks = version_tokens(suffix);
+        if !toks.is_empty() && toks.iter().all(|t| t == "remaster" || t == "remastered") {
+            base = &title[..idx];
+        }
+    }
+    let mut out = String::with_capacity(base.len());
+    let mut depth = 0usize;
+    let mut segment = String::new();
+    for ch in base.chars() {
+        match ch {
+            '(' | '[' | '（' => {
+                depth += 1;
+                segment.push(ch);
+            }
+            ')' | ']' | '）' if depth > 0 => {
+                segment.push(ch);
+                depth -= 1;
+                if depth == 0 {
+                    let toks = version_tokens(&segment);
+                    let cosmetic = toks.iter().all(|t| t == "remaster" || t == "remastered");
+                    if !cosmetic {
+                        out.push_str(&segment);
+                    }
+                    segment.clear();
+                }
+            }
+            _ if depth > 0 => segment.push(ch),
+            _ => out.push(ch),
+        }
+    }
+    if depth > 0 {
+        out.push_str(&segment);
+    }
+    out
 }
 
 /// QQ translation/romanization derivatives are not original-language lyric
@@ -1774,10 +2833,12 @@ fn alternative_matches_track(item: &Alternative, query: &LyricsQuery, meta: &Tra
     if let Some(title) = claimed_title.as_deref().filter(|t| !t.trim().is_empty())
         && !target_title.trim().is_empty()
     {
-        if normalize_folded(title) != normalize_folded(target_title) {
+        if normalize_folded(&identity_title(title))
+            != normalize_folded(&identity_title(target_title))
+        {
             return false;
         }
-        if version_tokens(title) != version_tokens(target_title) {
+        if version_tokens(&identity_title(title)) != version_tokens(&identity_title(target_title)) {
             return false;
         }
     }
@@ -1956,6 +3017,18 @@ pub(crate) fn apply_candidate_validation(
         // Wordless (e.g. punctuation-only) candidates are malformed and are
         // dropped even on the unverified pass-through path.
         alternatives.retain(|item| has_lyric_words(&alternative_text(item)));
+        // De-duplicate by provider + normalized text, keeping the highest
+        // priority variant (input is priority-sorted by the caller, so the
+        // first occurrence wins); previously duplicates passed through here.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        alternatives.retain(|item| {
+            let key = format!(
+                "{}|{}",
+                item.provider,
+                fnv1a_hex(&validation::normalize_lyrics_text(&alternative_text(item)))
+            );
+            seen.insert(key)
+        });
         for item in alternatives.iter_mut() {
             annotate_validation(item, false, None, None, None, "unverified");
         }
@@ -1984,7 +3057,19 @@ pub(crate) fn apply_candidate_validation(
             continue;
         }
         if is_derivative_provider(item.provider) {
-            if !has_lyric_words(&alternative_text(&item)) {
+            let text = alternative_text(&item);
+            if !has_lyric_words(&text) {
+                continue;
+            }
+            // Record the provider+text key so a later original-language
+            // candidate with the same text cannot slip in as a duplicate
+            // of a retained derivative (and vice versa).
+            let key = format!(
+                "{}|{}",
+                item.provider,
+                fnv1a_hex(&validation::normalize_lyrics_text(&text))
+            );
+            if !seen.insert(key) {
                 continue;
             }
             annotate_validation(&mut item, false, None, None, None, "unverified");
@@ -2103,6 +3188,10 @@ fn finalize_response_from_alternatives(
     // not removed by `clean_alternative_metadata`). Per-provider failures
     // were already isolated above (`errors`); validation is pure text.
     apply_candidate_validation(&mut alternatives, &query, &meta);
+    // Accepted near-duplicates with different timings (same normalized
+    // text from the same provider) collapse here; the text key makes this
+    // safe in both modes and keeps the richest variant.
+    deduplicate(&mut alternatives, query.full);
     let mut providers = BTreeMap::<String, Vec<Alternative>>::new();
     for mut item in alternatives {
         item.priority = compute_priority(&item);
@@ -2148,80 +3237,224 @@ pub async fn resolve_uncached(
     resolve_uncached_streaming(client, fast, query, |_| {}).await
 }
 
-/// Streaming variant of [`resolve_uncached`]: spawns all providers concurrently
-/// onto a `JoinSet` and emits a partial validated `Response` via `on_progress`
-/// as each provider returns results.
+/// Per-provider wall-clock budget in the resolve pipeline. Multi-step
+/// providers normally finish in a few seconds; without a cap a retry storm
+/// (3 attempts x 8 s timeouts per step) can stall the final response long
+/// after every other provider has landed.
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
+
+fn spawn_provider<Fut>(
+    set: &mut tokio::task::JoinSet<Result<Vec<Alternative>, ProviderError>>,
+    provider: &'static str,
+    fut: Fut,
+) where
+    Fut: std::future::Future<Output = Result<Vec<Alternative>, ProviderError>> + Send + 'static,
+{
+    set.spawn(async move {
+        match tokio::time::timeout(PROVIDER_TIMEOUT, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(ProviderError {
+                provider,
+                message: "provider timeout".into(),
+            }),
+        }
+    });
+}
+
+/// Reject queries `resolve_query_context` would reject, without any network
+/// traffic, so the early provider wave can start before context resolution.
+fn validate_query_early(query: &LyricsQuery) -> Result<(), String> {
+    let mut has_id = query.video_id.is_some()
+        || query.spotify_id.is_some()
+        || query.apple_music_id.is_some()
+        || query.isrc.is_some();
+    if let Some(track_url) = query.track_url.as_deref() {
+        if track_url.len() > 2048 {
+            return Err("track_url is too long".into());
+        }
+        if parse_track_url(track_url).is_none() {
+            return Err("unsupported track_url".into());
+        }
+        has_id = true;
+    }
+    if !has_id && (query.title.trim().is_empty() || query.artist.trim().is_empty()) {
+        return Err("provide title and artist, a supported track_url, or a track ID".into());
+    }
+    if query.title.len() > 256
+        || query.artist.len() > 256
+        || query.album.as_deref().is_some_and(|s| s.len() > 256)
+    {
+        return Err("query fields must be 256 bytes or fewer".into());
+    }
+    if query.video_id.as_deref().is_some_and(|s| s.len() > 128)
+        || query.spotify_id.as_deref().is_some_and(|s| s.len() > 128)
+        || query
+            .apple_music_id
+            .as_deref()
+            .is_some_and(|s| s.len() > 128)
+        || query.isrc.as_deref().is_some_and(|s| !valid_isrc(s))
+    {
+        return Err("invalid video_id, spotify_id, apple_music_id, or ISRC".into());
+    }
+    Ok(())
+}
+
+/// Streaming variant of [`resolve_uncached`]: title/artist-only providers
+/// start immediately on the caller's query while context resolution runs in
+/// parallel; ID-aware providers spawn onto the same `JoinSet` once the
+/// enriched query lands. A partial validated `Response` is emitted via
+/// `on_progress` as each provider returns results (snapshots taken before
+/// enrichment completes use the caller's original query/meta).
 pub async fn resolve_uncached_streaming<F>(
     client: &Client,
     fast: &Client,
-    mut query: LyricsQuery,
+    query: LyricsQuery,
     mut on_progress: F,
 ) -> Result<Response, String>
 where
     F: FnMut(Response) + Send,
 {
+    validate_query_early(&query)?;
     let mut errors = Vec::new();
-    let mut meta = TrackMeta::default();
     let caller_gave_album = query.album.is_some();
-    resolve_query_context(fast, &mut query, &mut meta).await?;
-    if !caller_gave_album {
-        // Keep auto-discovered album in `meta` for display, without letting
-        // a single/compilation difference reject valid studio lyrics.
-        query.album = None;
-    }
 
+    let pre_query = query.clone();
+    let pre_meta = TrackMeta::default();
     let mut set = tokio::task::JoinSet::new();
+    // Early wave: title/artist-only providers on the caller's query,
+    // overlapping context resolution instead of waiting behind it.
     {
         let c = client.clone();
-        let q = query.clone();
-        set.spawn(async move { fetch_youtube_music(&c, &q).await });
+        let q = pre_query.clone();
+        spawn_provider(
+            &mut set,
+            "lrclib",
+            async move { fetch_lrclib(&c, &q).await },
+        );
     }
     {
         let c = client.clone();
-        let q = query.clone();
-        set.spawn(async move { fetch_unison(&c, &q).await });
+        let q = pre_query.clone();
+        spawn_provider(
+            &mut set,
+            "qqmusic",
+            async move { fetch_qqmusic(&c, &q).await },
+        );
     }
     {
         let c = client.clone();
-        let q = query.clone();
-        set.spawn(async move { fetch_lrclib(&c, &q).await });
+        let q = pre_query.clone();
+        spawn_provider(&mut set, "kugou", async move { fetch_kugou(&c, &q).await });
     }
     {
         let c = client.clone();
-        let q = query.clone();
-        set.spawn(async move { fetch_binimum(&c, &q).await });
+        let q = pre_query.clone();
+        spawn_provider(&mut set, "lyrics.ovh", async move {
+            fetch_lyricsovh(&c, &q).await
+        });
     }
     {
         let c = client.clone();
-        let q = query.clone();
-        set.spawn(async move { fetch_qqmusic(&c, &q).await });
+        let q = pre_query.clone();
+        spawn_provider(&mut set, "apple music", async move {
+            fetch_apple_music(&c, &q).await
+        });
     }
     {
         let c = client.clone();
-        let q = query.clone();
-        set.spawn(async move { fetch_kugou(&c, &q).await });
+        let q = pre_query.clone();
+        spawn_provider(
+            &mut set,
+            "spotify",
+            async move { fetch_spotify(&c, &q).await },
+        );
+    }
+    {
+        let c = client.clone();
+        let q = pre_query.clone();
+        spawn_provider(
+            &mut set,
+            "deezer",
+            async move { fetch_deezer(&c, &q).await },
+        );
     }
 
-    let mut alternatives = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        let Ok(result) = joined else {
-            continue;
-        };
-        match result {
-            Ok(mut values) => {
-                if !values.is_empty() {
-                    alternatives.append(&mut values);
-                    on_progress(finalize_response_from_alternatives(
-                        query.clone(),
-                        meta.clone(),
-                        alternatives.clone(),
-                        errors.clone(),
-                    ));
+    // Context resolution owns the (mutated) query/meta in a spawned task so
+    // early results can stream out while it runs.
+    let mut ctx_handle = tokio::spawn({
+        let fast = fast.clone();
+        let mut query = query;
+        async move {
+            let mut meta = TrackMeta::default();
+            let res = resolve_query_context(&fast, &mut query, &mut meta).await;
+            (res, query, meta)
+        }
+    });
+
+    let mut alternatives: Vec<Alternative> = Vec::new();
+    let mut enriched: Option<(LyricsQuery, TrackMeta)> = None;
+    while enriched.is_none() || !set.is_empty() {
+        tokio::select! {
+            biased;
+            joined = set.join_next(), if !set.is_empty() => {
+                match joined {
+                    Some(Ok(Ok(mut values))) if !values.is_empty() => {
+                        alternatives.append(&mut values);
+                        let (snap_query, snap_meta) = match &enriched {
+                            Some((q, m)) => (q.clone(), m.clone()),
+                            None => (pre_query.clone(), pre_meta.clone()),
+                        };
+                        on_progress(finalize_response_from_alternatives(
+                            snap_query,
+                            snap_meta,
+                            alternatives.clone(),
+                            errors.clone(),
+                        ));
+                    }
+                    Some(Ok(Err(error))) => errors.push(error),
+                    _ => {}
                 }
             }
-            Err(error) => errors.push(error),
+            joined_ctx = &mut ctx_handle, if enriched.is_none() => {
+                let (res, mut ctx_query, ctx_meta) =
+                    joined_ctx.map_err(|e| e.to_string())?;
+                res?;
+                if !caller_gave_album {
+                    // Keep auto-discovered album in `meta` for display,
+                    // without letting a single/compilation difference
+                    // reject valid studio lyrics.
+                    ctx_query.album = None;
+                }
+                let late_query = ctx_query.clone();
+                enriched = Some((ctx_query, ctx_meta));
+                // Late wave: ID-aware providers benefit from the enriched
+                // query (discovered video_id / ISRC / Spotify / Apple IDs).
+                {
+                    let c = client.clone();
+                    let q = late_query.clone();
+                    spawn_provider(&mut set, "youtube music", async move {
+                        fetch_youtube_music(&c, &q).await
+                    });
+                }
+                {
+                    let c = client.clone();
+                    let q = late_query.clone();
+                    spawn_provider(&mut set, "unison", async move {
+                        fetch_unison(&c, &q).await
+                    });
+                }
+                {
+                    let c = client.clone();
+                    let q = late_query.clone();
+                    spawn_provider(&mut set, "binimum", async move {
+                        fetch_binimum(&c, &q).await
+                    });
+                }
+            }
         }
     }
+
+    let (mut query, meta) = enriched.expect("context resolution completed");
     if !alternatives
         .iter()
         .any(|item| item.provider == "youtube music")
@@ -2233,6 +3466,22 @@ where
             query.video_id = Some(winner_id);
         }
         alternatives.append(&mut ytm_alts);
+    }
+    if alternatives.is_empty() && !query.title.trim().is_empty() && !query.artist.trim().is_empty()
+    {
+        // Last resort: AZLyrics HTML scrape (never bypasses access
+        // challenges; `fetch_azlyrics` errors out cleanly when blocked).
+        match tokio::time::timeout(PROVIDER_TIMEOUT, fetch_azlyrics(client, &query)).await {
+            Ok(Ok(mut az)) => alternatives.append(&mut az),
+            Ok(Err(message)) => errors.push(ProviderError {
+                provider: "azlyrics",
+                message,
+            }),
+            Err(_) => errors.push(ProviderError {
+                provider: "azlyrics",
+                message: "provider timeout".into(),
+            }),
+        }
     }
     Ok(finalize_response_from_alternatives(
         query,
@@ -2358,11 +3607,15 @@ pub fn provider_priority_base(provider: &str) -> u32 {
     match provider {
         "youtube music" => 20_000_000,
         "unison" => 18_000_000,
+        "apple music" => 16_000_000,
         "binimum" => 15_000_000,
+        "spotify" => 14_000_000,
         "qqmusic" => 12_000_000,
         "lrclib" => 9_000_000,
         "kugou" => 6_000_000,
+        "deezer" => 5_000_000,
         "qqmusic-romanization" => 4_000_000,
+        "lyrics.ovh" => 2_000_000,
         "qqmusic-translation" => 3_000_000,
         "azlyrics" => 1_000_000,
         _ => 500_000,
@@ -2476,32 +3729,82 @@ pub fn sync_rank(sync: &str) -> u8 {
     }
 }
 
-pub fn deduplicate(alternatives: &mut Vec<Alternative>, full: bool) {
-    let mut merged = Vec::<Alternative>::new();
-    let dedup_key = |item: &Alternative| {
-        let Some(lyrics) = item.lyrics.as_ref() else {
-            return String::new();
-        };
-        if full {
-            serde_json::to_string(&lyrics.lines).unwrap_or_default()
-        } else {
-            lyrics
-                .lines
-                .iter()
-                .map(|line| normalize(&line.text))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
+/// Timing richness of one alternative (higher is richer): word/syllable
+/// timings beat line timings, which beat plain text/no timings. Within a
+/// class, more word-timed lines and more lines win. `sync_rank` (lower is
+/// richer) is folded in inverted so equal word coverage still prefers the
+/// richer sync type. Used to keep the best variant of a duplicate group.
+fn timing_richness_rank(item: &Alternative) -> (u8, u64, u64, std::cmp::Reverse<u8>) {
+    let Some(lyrics) = item.lyrics.as_ref() else {
+        return (0, 0, 0, std::cmp::Reverse(3));
     };
-    for mut item in alternatives.drain(..) {
-        let key = dedup_key(&item);
+    let word_lines = lyrics.lines.iter().filter(|l| !l.words.is_empty()).count() as u64;
+    let timed_lines = lyrics.lines.iter().filter(|l| l.start_ms.is_some()).count() as u64;
+    let class = if word_lines > 0 {
+        2
+    } else if timed_lines > 0 {
+        1
+    } else {
+        0
+    };
+    (
+        class,
+        word_lines,
+        timed_lines,
+        std::cmp::Reverse(sync_rank(item.sync_type)),
+    )
+}
+
+/// Normalized lyric text used as the duplicate-group key in both modes.
+/// `full` mode previously keyed on the serde_json of the full lines, so
+/// the same text with different timings/word spans never merged (which,
+/// with vey always sending `full: true`, surfaced as e.g. three identical
+/// "LRCLib · RichSync" entries). Keying on the normalized text — the same
+/// `validation::normalize_lyrics_text` the `!full` branch conceptually
+/// targets — collapses those regardless of timing. `!full` keeps its
+/// historical `normalize` key semantics unchanged.
+fn dedup_text_key(item: &Alternative, full: bool) -> String {
+    let Some(lyrics) = item.lyrics.as_ref() else {
+        return String::new();
+    };
+    if full {
+        validation::normalize_lyrics_text(&alternative_text(item))
+    } else {
+        lyrics
+            .lines
+            .iter()
+            .map(|line| normalize(&line.text))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+pub fn deduplicate(alternatives: &mut Vec<Alternative>, full: bool) {
+    // Keep the best variant per (provider, normalized-text) group: richest
+    // timing first, then the caller's existing order (callers sort by
+    // priority before calling, so the earliest — highest-priority —
+    // variant wins ties). The sort is stable, so equal-richness variants
+    // retain their incoming priority order; the winner is then moved to
+    // the position of the group's first occurrence so output ordering is
+    // unchanged for non-duplicate groups.
+    let mut indexed: Vec<(usize, Alternative)> = alternatives.drain(..).enumerate().collect();
+    indexed.sort_by(|a, b| {
+        timing_richness_rank(&b.1)
+            .cmp(&timing_richness_rank(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut merged: Vec<(usize, String, Alternative)> = Vec::new();
+    for (orig_idx, mut item) in indexed {
+        let key = dedup_text_key(&item, full);
         if key.is_empty() {
+            // No lyric text (missing/wordless lines): pass through as its
+            // own singleton rather than dropping it on a shared empty key.
+            merged.push((orig_idx, String::new(), item));
             continue;
         }
-        if let Some(existing) = merged
-            .iter_mut()
-            .find(|candidate| candidate.provider == item.provider && dedup_key(candidate) == key)
-        {
+        if let Some((_, _, existing)) = merged.iter_mut().find(|(_, k, candidate)| {
+            !k.is_empty() && candidate.provider == item.provider && *k == key
+        }) {
             let sources = existing
                 .metadata
                 .entry("duplicate_sources".into())
@@ -2520,10 +3823,12 @@ pub fn deduplicate(alternatives: &mut Vec<Alternative>, full: bool) {
         } else {
             item.metadata
                 .insert("duplicate_count".into(), Value::from(1));
-            merged.push(item);
+            merged.push((orig_idx, key, item));
         }
     }
-    *alternatives = merged;
+    // Restore first-occurrence order of the surviving groups.
+    merged.sort_by_key(|(orig_idx, _, _)| *orig_idx);
+    *alternatives = merged.into_iter().map(|(_, _, item)| item).collect();
 }
 
 fn build_unison_alternatives(
@@ -2757,191 +4062,80 @@ pub async fn fetch_unison(
                 candidates.extend(items);
             }
         }
+        // Keyword search can return unrelated popular uploads for obscure
+        // queries; with no title/artist/ID corroboration (`match_confidence`
+        // near zero) they must not become unverified pass-through results.
+        candidates.retain(|item| {
+            item.metadata
+                .get("match_confidence")
+                .and_then(Value::as_u64)
+                .is_some_and(|confidence| confidence >= 25)
+        });
     }
     candidates.sort_by_key(unison_rank);
-    candidates.truncate(1);
+    // Keep up to three distinct-text variants (previously only the single
+    // best): identical texts merge downstream in `deduplicate`, while
+    // different texts are genuine recording/edit alternatives.
+    let mut seen_texts: Vec<String> = Vec::new();
+    candidates.retain(|item| {
+        let key = fnv1a_hex(&validation::normalize_lyrics_text(&alternative_text(item)));
+        if seen_texts.contains(&key) {
+            false
+        } else {
+            seen_texts.push(key);
+            true
+        }
+    });
+    candidates.truncate(3);
     Ok(candidates)
 }
 
-pub async fn fetch_lrclib(
-    client: &Client,
-    query: &LyricsQuery,
-) -> Result<Vec<Alternative>, ProviderError> {
-    if query.title.trim().is_empty() || query.artist.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let duration = query
-        .duration_ms
-        .map(|ms| ((ms as f64) / 1000.0).round() as u64);
-    let mut get_req = client.get("https://lrclib.net/api/get").query(&[
-        ("track_name", query.title.as_str()),
-        ("artist_name", query.artist.as_str()),
-    ]);
-    if let Some(album) = query.album.as_deref() {
-        get_req = get_req.query(&[("album_name", album)]);
-    }
-    if let Some(duration) = duration {
-        get_req = get_req.query(&[("duration", duration)]);
-    }
-    let search_req = client.get("https://lrclib.net/api/search").query(&[
-        ("track_name", query.title.as_str()),
-        ("artist_name", query.artist.as_str()),
-    ]);
-    let (get_res, search_res) =
-        tokio::join!(get_json(get_req, "lrclib"), get_json(search_req, "lrclib"));
-    let mut record = match get_res {
-        Ok(v) => v,
-        Err(err) => {
-            if let Ok(found) = &search_res {
-                if !found.is_null() {
-                    Value::Null
-                } else {
-                    return Err(err);
-                }
-            } else {
-                return Err(err);
+/// Normalized-text hash of a raw LRCLib record's best lyric field
+/// (lyricsfile, then syncedLyrics, then plainLyrics — richest first).
+/// Empty when the record carries no lyric text. Used to de-duplicate
+/// records across `/api/get` + `/api/search` results before expansion:
+/// different uploads of the same song frequently repeat identical text,
+/// which would otherwise reappear as duplicate alternatives downstream.
+fn lrclib_record_text_key(record: &Value) -> String {
+    for field in ["lyricsfile", "syncedLyrics", "plainLyrics"] {
+        if let Some(raw) = record[field].as_str().filter(|s| !s.trim().is_empty()) {
+            // Key on parsed line text (timings stripped), so the same lyric
+            // text in a differently-timed LRC/YAML field still collides.
+            let text = parse(raw).map_or_else(
+                || raw.to_owned(),
+                |(_, _, lines)| {
+                    lines
+                        .iter()
+                        .map(|line| line.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+            );
+            let key = fnv1a_hex(&validation::normalize_lyrics_text(&text));
+            if !key.is_empty() {
+                return key;
             }
         }
-    };
-    let search_match = search_res.ok().and_then(|found| {
-        let wanted_title = normalize_folded(&query.title);
-        let wanted_artist = normalize_folded(&query.artist);
-        let p_artist = normalize_folded(primary_artist(&query.artist));
-        let wanted_secs = duration.map(|d| d as f64);
-        let mut matches = found
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| {
-                let same_title = item["trackName"]
-                    .as_str()
-                    .is_some_and(|s| normalize_folded(s) == wanted_title);
-                let same_artist = item["artistName"].as_str().is_some_and(|s| {
-                    let norm = normalize_folded(s);
-                    norm == wanted_artist
-                        || norm.contains(&wanted_artist)
-                        || wanted_artist.contains(&norm)
-                        || (!p_artist.is_empty()
-                            && (norm.contains(&p_artist) || p_artist.contains(&norm)))
-                });
-                let same_duration = wanted_secs.is_none_or(|target| {
-                    item["duration"]
-                        .as_f64()
-                        .is_some_and(|secs| (secs - target).abs() <= 8.0)
-                });
-                let has_any = item["lyricsfile"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty())
-                    || item["syncedLyrics"]
-                        .as_str()
-                        .is_some_and(|s| !s.trim().is_empty())
-                    || item["plainLyrics"]
-                        .as_str()
-                        .is_some_and(|s| !s.trim().is_empty());
-                same_title && same_artist && same_duration && has_any
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        matches.sort_by_key(|item| {
-            (
-                u8::from(item["hasWordSync"].as_bool() != Some(true)),
-                u8::from(
-                    item["syncedLyrics"]
-                        .as_str()
-                        .is_none_or(|s| s.trim().is_empty()),
-                ),
-            )
-        });
-        matches.into_iter().next()
-    });
-    let get_has_lyrics = !record.is_null()
-        && (record["lyricsfile"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
-            || record["syncedLyrics"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty())
-            || record["plainLyrics"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty()));
-    if !get_has_lyrics {
-        if let Some(matched) = search_match {
-            record = matched;
-        } else {
-            // Deeper search: retry LRCLib with stripped title + primary artist when
-            // featured credits or multi-artist commas blocked exact search.
-            let p_artist = primary_artist(&query.artist);
-            let base_title = strip_parens(&query.title);
-            let clean_title = base_title.trim();
-            if p_artist != query.artist.trim() || clean_title != query.title.trim() {
-                if let Ok(found) = get_json(
-                    client
-                        .get("https://lrclib.net/api/search")
-                        .query(&[("track_name", clean_title), ("artist_name", p_artist)]),
-                    "lrclib",
-                )
-                .await
-                {
-                    let wanted_title = normalize(clean_title);
-                    let wanted_artist = normalize(p_artist);
-                    let wanted_secs = duration.map(|d| d as f64);
-                    let mut matches: Vec<Value> = found
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|item| {
-                            let same_title = item["trackName"]
-                                .as_str()
-                                .is_some_and(|s| normalize(s) == wanted_title);
-                            let same_artist = item["artistName"].as_str().is_some_and(|s| {
-                                let norm = normalize(s);
-                                !norm.is_empty()
-                                    && (norm.contains(&wanted_artist)
-                                        || wanted_artist.contains(&norm))
-                            });
-                            let same_duration = wanted_secs.is_none_or(|target| {
-                                item["duration"]
-                                    .as_f64()
-                                    .is_some_and(|secs| (secs - target).abs() <= 8.0)
-                            });
-                            let has_any = item["lyricsfile"]
-                                .as_str()
-                                .is_some_and(|s| !s.trim().is_empty())
-                                || item["syncedLyrics"]
-                                    .as_str()
-                                    .is_some_and(|s| !s.trim().is_empty())
-                                || item["plainLyrics"]
-                                    .as_str()
-                                    .is_some_and(|s| !s.trim().is_empty());
-                            same_title && same_artist && same_duration && has_any
-                        })
-                        .cloned()
-                        .collect();
-                    matches.sort_by_key(|item| {
-                        (
-                            u8::from(item["hasWordSync"].as_bool() != Some(true)),
-                            u8::from(
-                                item["syncedLyrics"]
-                                    .as_str()
-                                    .is_none_or(|s| s.trim().is_empty()),
-                            ),
-                        )
-                    });
-                    if let Some(deep) = matches.into_iter().next() {
-                        record = deep;
-                    }
-                }
-            }
-        }
-    } else if record["hasWordSync"].as_bool() != Some(true) {
-        if let Some(matched) = search_match.filter(|m| m["hasWordSync"].as_bool() == Some(true)) {
-            record = matched;
-        }
     }
-    if record.is_null() {
-        return Ok(Vec::new());
-    }
+    String::new()
+}
+
+/// Build every alternative (richsync/wordsync/synced/plain as available)
+/// contributed by one LRCLib record. A record often carries the *same*
+/// text in `lyricsfile`, `syncedLyrics` and `plainLyrics`; only the
+/// richest representation of each distinct normalized text is kept
+/// (YAML first, then synced, then plain), so one record contributes at
+/// most one alternative per distinct text.
+fn lrclib_record_alternatives(record: &Value, query: &LyricsQuery) -> Vec<Alternative> {
     let mut results = Vec::new();
+    let mut seen_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_unique = |results: &mut Vec<Alternative>, item: Alternative| {
+        let key = fnv1a_hex(&validation::normalize_lyrics_text(&alternative_text(&item)));
+        if !key.is_empty() && !seen_texts.insert(key) {
+            return;
+        }
+        results.push(item);
+    };
     let record_url = record["id"]
         .as_u64()
         .map(|id| format!("https://lrclib.net/api/get/{id}"));
@@ -2970,7 +4164,7 @@ pub async fn fetch_lrclib(
             if let Some(ws) = record.get("hasWordSync") {
                 a.metadata.insert("has_word_sync".into(), ws.clone());
             }
-            results.push(a);
+            push_unique(&mut results, a);
         }
     }
     if query.full || !has_synced_or_rich {
@@ -2979,29 +4173,365 @@ pub async fn fetch_lrclib(
                 break;
             }
             if let Some(raw) = record[field].as_str().filter(|s| !s.trim().is_empty()) {
-                results.extend(
-                    one(
-                        "lrclib",
-                        raw,
-                        record["trackName"].as_str().or(Some(&query.title)),
-                        record["artistName"].as_str().or(Some(&query.artist)),
-                        record["albumName"].as_str().or(query.album.as_deref()),
-                    )
-                    .into_iter()
-                    .map(|mut a| {
-                        a.sync_type = expected;
-                        if let Some(url) = record_url.as_ref() {
-                            a.source_url = url.clone();
-                        }
-                        if let Some(id) = record.get("id") {
-                            a.metadata.insert("id".into(), id.clone());
-                        }
-                        a.priority = compute_priority(&a);
-                        a
-                    }),
-                );
+                for mut a in one(
+                    "lrclib",
+                    raw,
+                    record["trackName"].as_str().or(Some(&query.title)),
+                    record["artistName"].as_str().or(Some(&query.artist)),
+                    record["albumName"].as_str().or(query.album.as_deref()),
+                ) {
+                    a.sync_type = expected;
+                    if let Some(url) = record_url.as_ref() {
+                        a.source_url = url.clone();
+                    }
+                    if let Some(id) = record.get("id") {
+                        a.metadata.insert("id".into(), id.clone());
+                    }
+                    a.priority = compute_priority(&a);
+                    push_unique(&mut results, a);
+                }
             }
         }
+    }
+    results
+}
+
+pub async fn fetch_lrclib(
+    client: &Client,
+    query: &LyricsQuery,
+) -> Result<Vec<Alternative>, ProviderError> {
+    if query.title.trim().is_empty() || query.artist.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let duration = query
+        .duration_ms
+        .map(|ms| ((ms as f64) / 1000.0).round() as u64);
+    let mut get_req = client.get("https://lrclib.net/api/get").query(&[
+        ("track_name", query.title.as_str()),
+        ("artist_name", query.artist.as_str()),
+    ]);
+    if let Some(album) = query.album.as_deref() {
+        get_req = get_req.query(&[("album_name", album)]);
+    }
+    if let Some(duration) = duration {
+        get_req = get_req.query(&[("duration", duration)]);
+    }
+    let search_req = client.get("https://lrclib.net/api/search").query(&[
+        ("track_name", query.title.as_str()),
+        ("artist_name", query.artist.as_str()),
+    ]);
+    let (get_res, search_res) =
+        tokio::join!(get_json(get_req, "lrclib"), get_json(search_req, "lrclib"));
+    let record = match get_res {
+        Ok(v) => v,
+        Err(err) => {
+            if let Ok(found) = &search_res {
+                if !found.is_null() {
+                    Value::Null
+                } else {
+                    return Err(err);
+                }
+            } else {
+                return Err(err);
+            }
+        }
+    };
+    let search_matches: Vec<Value> = search_res
+        .ok()
+        .map(|found| {
+            let wanted_title = normalize_folded(&identity_title(&query.title));
+            let wanted_artist = normalize_folded(&query.artist);
+            let p_artist = normalize_folded(primary_artist(&query.artist));
+            let wanted_secs = duration.map(|d| d as f64);
+            let duration_diff = |item: &Value| -> f64 {
+                match (wanted_secs, item["duration"].as_f64()) {
+                    (Some(target), Some(secs)) => (secs - target).abs(),
+                    _ => 0.0,
+                }
+            };
+            let mut matches = found
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    let same_title = item["trackName"]
+                        .as_str()
+                        .is_some_and(|s| normalize_folded(&identity_title(s)) == wanted_title);
+                    let same_artist = item["artistName"].as_str().is_some_and(|s| {
+                        let norm = normalize_folded(s);
+                        norm == wanted_artist
+                            || norm.contains(&wanted_artist)
+                            || wanted_artist.contains(&norm)
+                            || (!p_artist.is_empty()
+                                && (norm.contains(&p_artist) || p_artist.contains(&norm)))
+                    });
+                    // Accept ±20 s (radio/single edits) but rank closeness
+                    // below sync quality when picking records.
+                    let same_duration = wanted_secs.is_none_or(|target| {
+                        item["duration"]
+                            .as_f64()
+                            .is_some_and(|secs| (secs - target).abs() <= 20.0)
+                    });
+                    let has_any = item["lyricsfile"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || item["syncedLyrics"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        || item["plainLyrics"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty());
+                    same_title && same_artist && same_duration && has_any
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            matches.sort_by_key(|item| {
+                (
+                    u8::from(item["hasWordSync"].as_bool() != Some(true)),
+                    u8::from(
+                        item["syncedLyrics"]
+                            .as_str()
+                            .is_none_or(|s| s.trim().is_empty()),
+                    ),
+                    (duration_diff(item) * 10.0) as u64,
+                )
+            });
+            // Keep the best few distinct LRCLib records (different uploads
+            // of the same song with different sync quality). De-duplicate
+            // by id *and* by normalized-text hash: different upload ids
+            // frequently carry identical text, which would otherwise
+            // expand into duplicate alternatives downstream.
+            let mut seen_ids: Vec<Value> = Vec::new();
+            let mut seen_texts: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut distinct = Vec::new();
+            for matched in matches {
+                let id = matched.get("id").cloned().unwrap_or(Value::Null);
+                if seen_ids.contains(&id) {
+                    continue;
+                }
+                let text_key = lrclib_record_text_key(&matched);
+                if !text_key.is_empty() && !seen_texts.insert(text_key) {
+                    continue;
+                }
+                seen_ids.push(id);
+                distinct.push(matched);
+                if distinct.len() >= 3 {
+                    break;
+                }
+            }
+            distinct
+        })
+        .unwrap_or_default();
+    let get_has_lyrics = !record.is_null()
+        && (record["lyricsfile"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            || record["syncedLyrics"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+            || record["plainLyrics"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()));
+    // Candidate records, best first: the exact `/api/get` hit (when it has
+    // lyrics) plus up to two further distinct search matches. Previously
+    // only a single record survived, discarding other sync-quality uploads.
+    let mut records: Vec<Value> = Vec::new();
+    let mut record_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if get_has_lyrics {
+        record_texts.insert(lrclib_record_text_key(&record));
+        records.push(record.clone());
+    }
+    for matched in &search_matches {
+        if records.len() >= 3 {
+            break;
+        }
+        let duplicate = matched.get("id").is_some()
+            && records
+                .iter()
+                .any(|seen| seen.get("id") == matched.get("id"));
+        if duplicate {
+            continue;
+        }
+        // Different upload ids carrying identical text would expand into
+        // duplicate alternatives; keep only the first (best) record.
+        let text_key = lrclib_record_text_key(matched);
+        if !text_key.is_empty() && !record_texts.insert(text_key) {
+            continue;
+        }
+        records.push(matched.clone());
+    }
+    if records.is_empty() {
+        // Deeper search: retry LRCLib with stripped title + primary artist when
+        // featured credits or multi-artist commas blocked exact search.
+        let p_artist = primary_artist(&query.artist);
+        let base_title = strip_parens(&query.title);
+        let clean_title = base_title.trim();
+        if p_artist != query.artist.trim() || clean_title != query.title.trim() {
+            if let Ok(found) = get_json(
+                client
+                    .get("https://lrclib.net/api/search")
+                    .query(&[("track_name", clean_title), ("artist_name", p_artist)]),
+                "lrclib",
+            )
+            .await
+            {
+                let wanted_title = normalize_folded(&identity_title(clean_title));
+                let wanted_artist = normalize_folded(p_artist);
+                let wanted_secs = duration.map(|d| d as f64);
+                let mut matches: Vec<Value> = found
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| {
+                        let same_title = item["trackName"]
+                            .as_str()
+                            .is_some_and(|s| normalize_folded(&identity_title(s)) == wanted_title);
+                        let same_artist = item["artistName"].as_str().is_some_and(|s| {
+                            let norm = normalize_folded(s);
+                            !norm.is_empty()
+                                && (norm.contains(&wanted_artist) || wanted_artist.contains(&norm))
+                        });
+                        let same_duration = wanted_secs.is_none_or(|target| {
+                            item["duration"]
+                                .as_f64()
+                                .is_some_and(|secs| (secs - target).abs() <= 20.0)
+                        });
+                        let has_any = item["lyricsfile"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty())
+                            || item["syncedLyrics"]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty())
+                            || item["plainLyrics"]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty());
+                        same_title && same_artist && same_duration && has_any
+                    })
+                    .cloned()
+                    .collect();
+                matches.sort_by_key(|item| {
+                    (
+                        u8::from(item["hasWordSync"].as_bool() != Some(true)),
+                        u8::from(
+                            item["syncedLyrics"]
+                                .as_str()
+                                .is_none_or(|s| s.trim().is_empty()),
+                        ),
+                        wanted_secs.map_or(0, |target| {
+                            (item["duration"]
+                                .as_f64()
+                                .map_or(0.0, |secs| (secs - target).abs())
+                                * 10.0) as u64
+                        }),
+                    )
+                });
+                // Take up to two records with distinct ids and texts.
+                let mut taken = 0;
+                for matched in matches {
+                    if taken >= 2 {
+                        break;
+                    }
+                    let text_key = lrclib_record_text_key(&matched);
+                    if !text_key.is_empty() && !record_texts.insert(text_key) {
+                        continue;
+                    }
+                    records.push(matched);
+                    taken += 1;
+                }
+            }
+        }
+    }
+    if records.is_empty() {
+        // Free-text fallback: `/api/search?q=...` also surfaces records whose
+        // trackName embeds the artist ("Artist - Title") or other exports
+        // that exact track/artist search misses.
+        let p_artist = primary_artist(&query.artist);
+        let base_title = strip_parens(&query.title);
+        let q = format!("{} {}", base_title.trim(), p_artist.trim());
+        if let Ok(found) = get_json(
+            client
+                .get("https://lrclib.net/api/search")
+                .query(&[("q", q.as_str())]),
+            "lrclib",
+        )
+        .await
+        {
+            let wanted_title = normalize_folded(&identity_title(&query.title));
+            let wanted_artist = normalize_folded(&query.artist);
+            let p_wanted = normalize_folded(p_artist);
+            let wanted_secs = duration.map(|d| d as f64);
+            let mut matches: Vec<Value> = found
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    let title_ok = !wanted_title.is_empty()
+                        && item["trackName"].as_str().is_some_and(|s| {
+                            let t = normalize_folded(&identity_title(s));
+                            t == wanted_title || t.ends_with(&wanted_title)
+                        });
+                    let artist_ok = item["artistName"].as_str().is_some_and(|s| {
+                        let norm = normalize_folded(s);
+                        !norm.is_empty()
+                            && (norm == wanted_artist
+                                || norm.contains(&wanted_artist)
+                                || wanted_artist.contains(&norm)
+                                || (!p_wanted.is_empty()
+                                    && (norm.contains(&p_wanted) || p_wanted.contains(&norm))))
+                    });
+                    let same_duration = wanted_secs.is_none_or(|target| {
+                        item["duration"]
+                            .as_f64()
+                            .is_some_and(|secs| (secs - target).abs() <= 20.0)
+                    });
+                    let has_any = item["lyricsfile"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || item["syncedLyrics"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        || item["plainLyrics"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty());
+                    title_ok && artist_ok && same_duration && has_any
+                })
+                .cloned()
+                .collect();
+            matches.sort_by_key(|item| {
+                (
+                    u8::from(item["hasWordSync"].as_bool() != Some(true)),
+                    u8::from(
+                        item["syncedLyrics"]
+                            .as_str()
+                            .is_none_or(|s| s.trim().is_empty()),
+                    ),
+                    wanted_secs.map_or(0, |target| {
+                        (item["duration"]
+                            .as_f64()
+                            .map_or(0.0, |secs| (secs - target).abs())
+                            * 10.0) as u64
+                    }),
+                )
+            });
+            // Take up to two records with distinct texts.
+            let mut taken = 0;
+            for matched in matches {
+                if taken >= 2 {
+                    break;
+                }
+                let text_key = lrclib_record_text_key(&matched);
+                if !text_key.is_empty() && !record_texts.insert(text_key) {
+                    continue;
+                }
+                records.push(matched);
+                taken += 1;
+            }
+        }
+    }
+    let mut results = Vec::new();
+    for candidate in &records {
+        results.extend(lrclib_record_alternatives(candidate, query));
     }
     Ok(results)
 }
@@ -3018,19 +4548,26 @@ pub async fn fetch_binimum(
     let mut api_candidates = Vec::new();
 
     let api_fut = async {
-        let mut value = Value::Null;
-        if let Some(isrc) = isrc.as_deref() {
-            value = get_json(
-                client
-                    .get("https://lyrics-api.binimum.org/")
-                    .query(&[("isrc", isrc)]),
-                "binimum",
-            )
-            .await
-            .unwrap_or(Value::Null);
-        }
-        let has_results = value["results"].as_array().is_some_and(|a| !a.is_empty());
-        if !has_results && !query.title.trim().is_empty() && !query.artist.trim().is_empty() {
+        // ISRC and title/artist lookups are independent: race them and merge
+        // (previously an ISRC miss serially fell through to title, then a
+        // cleaned retry, each replacing the previous result set).
+        let isrc_fut = async {
+            match isrc.as_deref() {
+                Some(code) => get_json(
+                    client
+                        .get("https://lyrics-api.binimum.org/")
+                        .query(&[("isrc", code)]),
+                    "binimum",
+                )
+                .await
+                .unwrap_or(Value::Null),
+                None => Value::Null,
+            }
+        };
+        let title_fut = async {
+            if query.title.trim().is_empty() || query.artist.trim().is_empty() {
+                return Value::Null;
+            }
             let mut request = client.get("https://lyrics-api.binimum.org/").query(&[
                 ("track", query.title.as_str()),
                 ("artist", query.artist.as_str()),
@@ -3041,26 +4578,38 @@ pub async fn fetch_binimum(
             if let Some(duration) = query.duration_ms {
                 request = request.query(&[("duration", (duration / 1000).to_string())]);
             }
-            value = get_json(request, "binimum").await.unwrap_or(Value::Null);
-            let still_empty = value["results"].as_array().is_none_or(|a| a.is_empty());
-            if still_empty {
-                let p_artist = primary_artist(&query.artist);
-                let base_title = strip_parens(&query.title);
-                let clean_title = base_title.trim();
-                if p_artist != query.artist.trim() || clean_title != query.title.trim() {
-                    let retry = client
-                        .get("https://lyrics-api.binimum.org/")
-                        .query(&[("track", clean_title), ("artist", p_artist)]);
-                    value = get_json(retry, "binimum").await.unwrap_or(Value::Null);
+            get_json(request, "binimum").await.unwrap_or(Value::Null)
+        };
+        let (isrc_value, title_value) = tokio::join!(isrc_fut, title_fut);
+        let mut results: Vec<Value> = Vec::new();
+        for source in [&isrc_value, &title_value] {
+            if let Some(items) = source["results"].as_array() {
+                for item in items {
+                    let duplicate = item["lyricsUrl"].as_str().is_some_and(|url| {
+                        results
+                            .iter()
+                            .any(|seen| seen["lyricsUrl"].as_str() == Some(url))
+                    });
+                    if !duplicate {
+                        results.push(item.clone());
+                    }
                 }
             }
         }
-        let mut results: Vec<Value> = value["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
+        if results.is_empty() && !query.title.trim().is_empty() && !query.artist.trim().is_empty() {
+            let p_artist = primary_artist(&query.artist);
+            let base_title = strip_parens(&query.title);
+            let clean_title = base_title.trim();
+            if p_artist != query.artist.trim() || clean_title != query.title.trim() {
+                let retry = client
+                    .get("https://lyrics-api.binimum.org/")
+                    .query(&[("track", clean_title), ("artist", p_artist)]);
+                let retry_value = get_json(retry, "binimum").await.unwrap_or(Value::Null);
+                if let Some(items) = retry_value["results"].as_array() {
+                    results.extend(items.iter().cloned());
+                }
+            }
+        }
         // Prefer word-level richsync TTML over line-synced or plain entries.
         results.sort_by_key(|r| match r["timing_type"].as_str() {
             Some("word") => 0u8,
@@ -3146,28 +4695,51 @@ pub async fn fetch_binimum(
                     queries.push(q);
                 }
             }
-            for q in queries {
-                let search = get_json(
-                    client.get("https://lrc.red/search.json").query(&[("q", q)]),
-                    "binimum",
-                )
-                .await?;
-                let hit = search["hits"].as_array().into_iter().flatten().find(|hit| {
-                    let hit_title = normalize_folded(hit["title"].as_str().unwrap_or_default());
-                    let hit_artist = normalize_folded(hit["artist"].as_str().unwrap_or_default());
-                    let title_ok = wanted_title.is_empty() || hit_title == wanted_title;
-                    let artist_ok = wanted_artist.is_empty()
-                        || hit_artist.contains(&wanted_artist)
-                        || wanted_artist.contains(&hit_artist)
-                        || (!p_wanted_artist.is_empty()
-                            && (hit_artist.contains(&p_wanted_artist)
-                                || p_wanted_artist.contains(&hit_artist)));
-                    title_ok && artist_ok && hit["isrc"].as_str().is_some_and(valid_isrc)
+            // Race the search spellings in parallel and keep the hit from
+            // the highest-priority query that produced one.
+            let mut search_set = tokio::task::JoinSet::new();
+            for (qi, q) in queries.iter().enumerate() {
+                let client = client.clone();
+                let q = (*q).to_owned();
+                let wanted_title = wanted_title.clone();
+                let wanted_artist = wanted_artist.clone();
+                let p_wanted_artist = p_wanted_artist.clone();
+                search_set.spawn(async move {
+                    let search = get_json(
+                        client
+                            .get("https://lrc.red/search.json")
+                            .query(&[("q", q.as_str())]),
+                        "binimum",
+                    )
+                    .await
+                    .ok()?;
+                    let hit = search["hits"].as_array().into_iter().flatten().find(|hit| {
+                        let hit_title = normalize_folded(hit["title"].as_str().unwrap_or_default());
+                        let hit_artist =
+                            normalize_folded(hit["artist"].as_str().unwrap_or_default());
+                        let title_ok = wanted_title.is_empty() || hit_title == wanted_title;
+                        let artist_ok = wanted_artist.is_empty()
+                            || hit_artist.contains(&wanted_artist)
+                            || wanted_artist.contains(&hit_artist)
+                            || (!p_wanted_artist.is_empty()
+                                && (hit_artist.contains(&p_wanted_artist)
+                                    || p_wanted_artist.contains(&hit_artist)));
+                        title_ok && artist_ok && hit["isrc"].as_str().is_some_and(valid_isrc)
+                    });
+                    hit.and_then(|h| h["isrc"].as_str())
+                        .map(|found| (qi, found.to_owned()))
                 });
-                if let Some(found_isrc) = hit.and_then(|h| h["isrc"].as_str()) {
-                    isrc_found = Some(found_isrc.to_owned());
-                    break;
+            }
+            let mut best_hit: Option<(usize, String)> = None;
+            while let Some(joined) = search_set.join_next().await {
+                if let Ok(Some((qi, found))) = joined
+                    && best_hit.as_ref().is_none_or(|(best_qi, _)| qi < *best_qi)
+                {
+                    best_hit = Some((qi, found));
                 }
+            }
+            if let Some((_, found)) = best_hit {
+                isrc_found = Some(found);
             }
         }
         let Some(isrc_str) = isrc_found else {
@@ -3494,6 +5066,107 @@ pub async fn fetch_youtube_music(
     Ok(alternatives)
 }
 
+/// KuGou KRC payloads arrive as `krc1` + XOR-obfuscated zlib stream
+/// (repeating 16-byte key, index resets at the payload start).
+// Fixed 16-byte XOR key from LyricDecoder (MIT), via UniLyric.
+const KUGOU_KRC_KEY: [u8; 16] = [
+    0x40, 0x47, 0x61, 0x77, 0x5E, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2D, 0xCE, 0xD2, 0x6E, 0x69,
+];
+
+fn decrypt_kugou_krc(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(b"krc") {
+        return None;
+    }
+    let payload = bytes.strip_prefix(b"krc1").unwrap_or(bytes);
+    let decoded: Vec<u8> = payload
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ KUGOU_KRC_KEY[i % 16])
+        .collect();
+    // KuGou's zlib stream sometimes carries a bad/extra trailer that strict
+    // decoders reject after producing the full plaintext — collect whatever
+    // was inflated before giving up, across zlib/raw-deflate variants.
+    fn inflate_collect<R: Read>(reader: R) -> Vec<u8> {
+        let mut reader = reader.take(2_000_001);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+            if out.len() > 2_000_000 {
+                break;
+            }
+        }
+        out
+    }
+    let out = inflate_collect(ZlibDecoder::new(decoded.as_slice()));
+    let out = if out.is_empty() {
+        inflate_collect(DeflateDecoder::new(decoded.as_slice()))
+    } else {
+        out
+    };
+    let out = if out.is_empty() && decoded.len() > 2 {
+        inflate_collect(DeflateDecoder::new(&decoded[2..]))
+    } else {
+        out
+    };
+    if out.is_empty() || out.len() > 2_000_000 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn kugou_download_raw(
+    client: &Client,
+    id: &str,
+    accesskey: &str,
+    fmt: &str,
+) -> Result<Option<String>, ProviderError> {
+    let response = send_retry(
+        client.get("https://lyrics.kugou.com/download").query(&[
+            ("fmt", fmt),
+            ("charset", "utf8"),
+            ("client", "pc"),
+            ("ver", "1"),
+            ("id", id),
+            ("accesskey", accesskey),
+        ]),
+        "kugou",
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let value = kugou_json(response).await?;
+    let Some(content) = value["content"].as_str() else {
+        return Ok(None);
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(content))
+        .map_err(|e| provider_error("kugou", e))?;
+    if decoded.len() > 2_000_000 {
+        return Err(provider_error("kugou", "decoded lyrics too large"));
+    }
+    if decoded.starts_with(b"krc") {
+        return Ok(decrypt_kugou_krc(&decoded));
+    }
+    if decoded.starts_with(&[0x78, 0x9c]) || decoded.starts_with(&[0x78, 0xda]) {
+        let mut decompressed = Vec::new();
+        ZlibDecoder::new(decoded.as_slice())
+            .take(2_000_001)
+            .read_to_end(&mut decompressed)
+            .map_err(|e| provider_error("kugou", e))?;
+        if decompressed.len() > 2_000_000 {
+            return Err(provider_error("kugou", "decoded lyrics too large"));
+        }
+        return Ok(Some(String::from_utf8_lossy(&decompressed).into_owned()));
+    }
+    Ok(Some(String::from_utf8_lossy(&decoded).into_owned()))
+}
+
 pub async fn fetch_kugou(
     client: &Client,
     query: &LyricsQuery,
@@ -3502,19 +5175,14 @@ pub async fn fetch_kugou(
         return Ok(Vec::new());
     }
     let keyword = format!("{} - {}", query.title.trim(), query.artist.trim());
-    let search = send_retry(
-        client
-            .get("https://mobileservice.kugou.com/api/v3/search/song")
-            .query(&[
-                ("version", "9108"),
-                ("plat", "0"),
-                ("pagesize", "8"),
-                ("showtype", "0"),
-                ("keyword", keyword.as_str()),
-            ]),
-        "kugou",
-    )
-    .await?;
+    // NOTE: build this URL by hand with %20 spaces — reqwest's form encoding
+    // turns spaces into `+`, which KuGou's search treats as a literal plus
+    // and silently degrades to cover-only results (verified live).
+    let search_url = format!(
+        "https://mobileservice.kugou.com/api/v3/search/song?version=9108&plat=0&pagesize=8&showtype=0&keyword={}",
+        encode_path_segment(&keyword)
+    );
+    let search = send_retry(client.get(search_url), "kugou").await?;
     if !search.status().is_success() {
         return Err(ProviderError {
             provider: "kugou",
@@ -3558,49 +5226,65 @@ pub async fn fetch_kugou(
             }
         }
     }
-    let mut picked: Option<(String, String)> = None;
-    for hash in matched_hashes.iter().take(3) {
-        let response = send_retry(
-            client.get("https://lyrics.kugou.com/search").query(&[
-                ("ver", "1"),
-                ("man", "yes"),
-                ("client", "pc"),
-                ("hash", hash.as_str()),
-            ]),
-            "kugou",
-        )
-        .await?;
-        if !response.status().is_success() {
-            return Err(ProviderError {
-                provider: "kugou",
-                message: format!("lyrics search HTTP {}", response.status()),
-            });
-        }
-        let candidates = kugou_json(response).await?;
-        if let Some(candidate) = candidates["candidates"].as_array().and_then(|v| v.first())
-            && let Some(id) = candidate["id"]
-                .as_u64()
-                .map(|n| n.to_string())
-                .or_else(|| candidate["id"].as_str().map(str::to_owned))
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            && let Some(accesskey) = candidate["accesskey"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() < 512)
-        {
-            picked = Some((id, accesskey.to_owned()));
-            break;
+    // Resolve up to three matched hashes in parallel (previously up to
+    // three sequential round trips) and keep every usable pick in order.
+    let mut pick_set = tokio::task::JoinSet::new();
+    for (idx, hash) in matched_hashes.iter().take(3).enumerate() {
+        let client = client.clone();
+        let hash = hash.clone();
+        pick_set.spawn(async move {
+            let picked: Option<(String, String)> = async {
+                let response = send_retry(
+                    client.get("https://lyrics.kugou.com/search").query(&[
+                        ("ver", "1"),
+                        ("man", "yes"),
+                        ("client", "pc"),
+                        ("hash", hash.as_str()),
+                    ]),
+                    "kugou",
+                )
+                .await
+                .ok()?;
+                if !response.status().is_success() {
+                    return None;
+                }
+                let candidates = kugou_json(response).await.ok()?;
+                let candidate = candidates["candidates"]
+                    .as_array()
+                    .and_then(|v| v.first())?;
+                let id = candidate["id"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| candidate["id"].as_str().map(str::to_owned))
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))?;
+                let accesskey = candidate["accesskey"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() < 512)?;
+                Some((id, accesskey.to_owned()))
+            }
+            .await;
+            (idx, picked)
+        });
+    }
+    let mut indexed_picks: Vec<(usize, (String, String))> = Vec::new();
+    while let Some(joined) = pick_set.join_next().await {
+        if let Ok((idx, Some(pick))) = joined {
+            indexed_picks.push((idx, pick));
         }
     }
-    if picked.is_none() {
-        let mut req = client.get("https://lyrics.kugou.com/search").query(&[
-            ("ver", "1"),
-            ("man", "yes"),
-            ("client", "pc"),
-            ("keyword", keyword.as_str()),
-        ]);
+    indexed_picks.sort_by_key(|(idx, _)| *idx);
+    let mut picked_list: Vec<(String, String)> =
+        indexed_picks.into_iter().map(|(_, pick)| pick).collect();
+    if picked_list.is_empty() {
+        // %20 keyword encoding here too (see search note above).
+        let mut search_url = format!(
+            "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword={}",
+            encode_path_segment(&keyword)
+        );
         if let Some(d) = query.duration_ms {
-            req = req.query(&[("duration", d.to_string())]);
+            search_url.push_str(&format!("&duration={d}"));
         }
+        let req = client.get(search_url);
         let response = send_retry(req, "kugou").await?;
         if response.status().is_success() {
             let candidates = kugou_json(response).await?;
@@ -3627,69 +5311,75 @@ pub async fn fetch_kugou(
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() < 512)
             {
-                picked = Some((id, accesskey.to_owned()));
+                picked_list.push((id, accesskey.to_owned()));
             }
         }
     }
-    let Some((id, accesskey)) = picked else {
+    if picked_list.is_empty() {
         return Ok(Vec::new());
-    };
-    let response = send_retry(
-        client.get("https://lyrics.kugou.com/download").query(&[
-            ("fmt", "lrc"),
-            ("charset", "utf8"),
-            ("client", "pc"),
-            ("ver", "1"),
-            ("id", id.as_str()),
-            ("accesskey", &accesskey),
-        ]),
-        "kugou",
-    )
-    .await?;
-    if !response.status().is_success() {
-        return Err(ProviderError {
-            provider: "kugou",
-            message: format!("lyrics download HTTP {}", response.status()),
+    }
+    // Download up to the two best picks in parallel; identical texts merge
+    // downstream in `deduplicate`.
+    let mut dl_set = tokio::task::JoinSet::new();
+    for (id, accesskey) in picked_list.iter().take(2).cloned() {
+        let client = client.clone();
+        let query = query.clone();
+        dl_set.spawn(async move {
+            // Word-timed KRC first (XOR+zlib, decrypted above), plain LRC
+            // as fallback. A KRC transport failure must not abort the LRC try.
+            let mut alternatives = Vec::new();
+            let mut used_fmt = "lrc";
+            for fmt in ["krc", "lrc"] {
+                let raw = match kugou_download_raw(&client, &id, &accesskey, fmt).await {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        if fmt == "krc" {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                };
+                alternatives = one(
+                    "kugou",
+                    &raw,
+                    Some(&query.title),
+                    Some(&query.artist),
+                    query.album.as_deref(),
+                );
+                if !alternatives.is_empty() {
+                    used_fmt = fmt;
+                    break;
+                }
+            }
+            for item in &mut alternatives {
+                item.source_url =
+                    format!("https://lyrics.kugou.com/download?fmt={used_fmt}&id={id}");
+            }
+            Ok(alternatives)
         });
     }
-    let value = kugou_json(response).await?;
-    let Some(content) = value["content"].as_str() else {
-        return Ok(Vec::new());
-    };
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(content)
-        .map_err(|e| provider_error("kugou", e))?;
-    if decoded.len() > 2_000_000 {
-        return Err(ProviderError {
-            provider: "kugou",
-            message: "decoded lyrics too large".into(),
-        });
-    }
-    let raw = if decoded.starts_with(&[0x78, 0x9c]) || decoded.starts_with(&[0x78, 0xda]) {
-        let mut decompressed = Vec::new();
-        ZlibDecoder::new(decoded.as_slice())
-            .take(2_000_001)
-            .read_to_end(&mut decompressed)
-            .map_err(|e| provider_error("kugou", e))?;
-        if decompressed.len() > 2_000_000 {
-            return Err(ProviderError {
-                provider: "kugou",
-                message: "decoded lyrics too large".into(),
-            });
+    let mut alternatives = Vec::new();
+    let mut first_error: Option<ProviderError> = None;
+    while let Some(joined) = dl_set.join_next().await {
+        match joined {
+            Ok(Ok(mut values)) => alternatives.append(&mut values),
+            Ok(Err(error)) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            Err(join_error) => {
+                if first_error.is_none() {
+                    first_error = Some(provider_error("kugou", join_error));
+                }
+            }
         }
-        String::from_utf8_lossy(&decompressed).into_owned()
-    } else {
-        String::from_utf8_lossy(&decoded).into_owned()
-    };
-    let mut alternatives = one(
-        "kugou",
-        &raw,
-        Some(&query.title),
-        Some(&query.artist),
-        query.album.as_deref(),
-    );
-    for item in &mut alternatives {
-        item.source_url = format!("https://lyrics.kugou.com/download?id={id}");
+    }
+    if alternatives.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(error);
     }
     Ok(alternatives)
 }
@@ -3720,6 +5410,443 @@ fn strip_parens(value: &str) -> String {
         }
     }
     out
+}
+
+// ─── QQ QRC decryption (ported from LyricsPlus qqmusic_crypto.go, Apache-2.0) ──
+// QQ returns word-timed QRC as hex-encoded 3DES ciphertext over zlibbed
+// text. Bug-compatible Rust port of their bit-level DES tables and key
+// schedule; verified against a captured live payload (see tests).
+
+const QQ_QRC_KEY: &[u8; 24] = b"!@#)(*$%123ZXC!@!@#)(NHL";
+
+const QQ_DES_SBOX: [[u32; 64]; 8] = [
+    [
+        14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12,
+        11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9,
+        1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
+    ],
+    [
+        15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 15, 12, 0, 1,
+        10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15,
+        4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
+    ],
+    [
+        10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5,
+        14, 12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6,
+        9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12,
+    ],
+    [
+        7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2,
+        12, 1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10,
+        10, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
+    ],
+    [
+        2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15,
+        10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14,
+        2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
+    ],
+    [
+        12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13,
+        14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5,
+        15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
+    ],
+    [
+        4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5,
+        12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4,
+        10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
+    ],
+    [
+        13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6,
+        11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10,
+        8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
+    ],
+];
+
+const QQ_KEY_PERM_C: [usize; 28] = [
+    56, 48, 40, 32, 24, 16, 8, 0, 57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59,
+    51, 43, 35,
+];
+const QQ_KEY_PERM_D: [usize; 28] = [
+    62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 60, 52, 44, 36, 28, 20, 12, 4,
+    27, 19, 11, 3,
+];
+const QQ_KEY_COMPRESSION: [usize; 48] = [
+    13, 16, 10, 23, 0, 4, 2, 27, 14, 5, 20, 9, 22, 18, 11, 3, 25, 7, 15, 6, 26, 19, 12, 1, 40, 51,
+    30, 36, 46, 54, 29, 39, 50, 44, 32, 47, 43, 48, 38, 55, 33, 52, 45, 41, 49, 35, 28, 31,
+];
+const QQ_KEY_RND_SHIFT: [u32; 16] = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
+
+fn qq_bitnum(a: &[u8], b: usize, c: u32) -> u32 {
+    let byte_idx = (b / 32) * 4 + 3 - ((b % 32) / 8);
+    (((a[byte_idx] >> (7 - (b % 8))) & 1) as u32) << c
+}
+
+fn qq_bitnum_intr(a: u32, b: u32, c: u32) -> u32 {
+    ((a >> (31 - b)) & 1) << c
+}
+
+fn qq_bitnum_intl(a: u32, b: u32, c: u32) -> u32 {
+    ((a << b) & 0x8000_0000) >> c
+}
+
+fn qq_sbox_bit(a: u8) -> usize {
+    ((a & 32) | ((a & 31) >> 1) | ((a & 1) << 4)) as usize
+}
+
+fn qq_initial_permutation(input: &[u8]) -> (u32, u32) {
+    let s0 = qq_bitnum(input, 57, 31)
+        | qq_bitnum(input, 49, 30)
+        | qq_bitnum(input, 41, 29)
+        | qq_bitnum(input, 33, 28)
+        | qq_bitnum(input, 25, 27)
+        | qq_bitnum(input, 17, 26)
+        | qq_bitnum(input, 9, 25)
+        | qq_bitnum(input, 1, 24)
+        | qq_bitnum(input, 59, 23)
+        | qq_bitnum(input, 51, 22)
+        | qq_bitnum(input, 43, 21)
+        | qq_bitnum(input, 35, 20)
+        | qq_bitnum(input, 27, 19)
+        | qq_bitnum(input, 19, 18)
+        | qq_bitnum(input, 11, 17)
+        | qq_bitnum(input, 3, 16)
+        | qq_bitnum(input, 61, 15)
+        | qq_bitnum(input, 53, 14)
+        | qq_bitnum(input, 45, 13)
+        | qq_bitnum(input, 37, 12)
+        | qq_bitnum(input, 29, 11)
+        | qq_bitnum(input, 21, 10)
+        | qq_bitnum(input, 13, 9)
+        | qq_bitnum(input, 5, 8)
+        | qq_bitnum(input, 63, 7)
+        | qq_bitnum(input, 55, 6)
+        | qq_bitnum(input, 47, 5)
+        | qq_bitnum(input, 39, 4)
+        | qq_bitnum(input, 31, 3)
+        | qq_bitnum(input, 23, 2)
+        | qq_bitnum(input, 15, 1)
+        | qq_bitnum(input, 7, 0);
+    let s1 = qq_bitnum(input, 56, 31)
+        | qq_bitnum(input, 48, 30)
+        | qq_bitnum(input, 40, 29)
+        | qq_bitnum(input, 32, 28)
+        | qq_bitnum(input, 24, 27)
+        | qq_bitnum(input, 16, 26)
+        | qq_bitnum(input, 8, 25)
+        | qq_bitnum(input, 0, 24)
+        | qq_bitnum(input, 58, 23)
+        | qq_bitnum(input, 50, 22)
+        | qq_bitnum(input, 42, 21)
+        | qq_bitnum(input, 34, 20)
+        | qq_bitnum(input, 26, 19)
+        | qq_bitnum(input, 18, 18)
+        | qq_bitnum(input, 10, 17)
+        | qq_bitnum(input, 2, 16)
+        | qq_bitnum(input, 60, 15)
+        | qq_bitnum(input, 52, 14)
+        | qq_bitnum(input, 44, 13)
+        | qq_bitnum(input, 36, 12)
+        | qq_bitnum(input, 28, 11)
+        | qq_bitnum(input, 20, 10)
+        | qq_bitnum(input, 12, 9)
+        | qq_bitnum(input, 4, 8)
+        | qq_bitnum(input, 62, 7)
+        | qq_bitnum(input, 54, 6)
+        | qq_bitnum(input, 46, 5)
+        | qq_bitnum(input, 38, 4)
+        | qq_bitnum(input, 30, 3)
+        | qq_bitnum(input, 22, 2)
+        | qq_bitnum(input, 14, 1)
+        | qq_bitnum(input, 6, 0);
+    (s0, s1)
+}
+
+fn qq_inverse_permutation(s0: u32, s1: u32) -> [u8; 8] {
+    let mut data = [0u8; 8];
+    data[3] = (qq_bitnum_intr(s1, 7, 7)
+        | qq_bitnum_intr(s0, 7, 6)
+        | qq_bitnum_intr(s1, 15, 5)
+        | qq_bitnum_intr(s0, 15, 4)
+        | qq_bitnum_intr(s1, 23, 3)
+        | qq_bitnum_intr(s0, 23, 2)
+        | qq_bitnum_intr(s1, 31, 1)
+        | qq_bitnum_intr(s0, 31, 0)) as u8;
+    data[2] = (qq_bitnum_intr(s1, 6, 7)
+        | qq_bitnum_intr(s0, 6, 6)
+        | qq_bitnum_intr(s1, 14, 5)
+        | qq_bitnum_intr(s0, 14, 4)
+        | qq_bitnum_intr(s1, 22, 3)
+        | qq_bitnum_intr(s0, 22, 2)
+        | qq_bitnum_intr(s1, 30, 1)
+        | qq_bitnum_intr(s0, 30, 0)) as u8;
+    data[1] = (qq_bitnum_intr(s1, 5, 7)
+        | qq_bitnum_intr(s0, 5, 6)
+        | qq_bitnum_intr(s1, 13, 5)
+        | qq_bitnum_intr(s0, 13, 4)
+        | qq_bitnum_intr(s1, 21, 3)
+        | qq_bitnum_intr(s0, 21, 2)
+        | qq_bitnum_intr(s1, 29, 1)
+        | qq_bitnum_intr(s0, 29, 0)) as u8;
+    data[0] = (qq_bitnum_intr(s1, 4, 7)
+        | qq_bitnum_intr(s0, 4, 6)
+        | qq_bitnum_intr(s1, 12, 5)
+        | qq_bitnum_intr(s0, 12, 4)
+        | qq_bitnum_intr(s1, 20, 3)
+        | qq_bitnum_intr(s0, 20, 2)
+        | qq_bitnum_intr(s1, 28, 1)
+        | qq_bitnum_intr(s0, 28, 0)) as u8;
+    data[7] = (qq_bitnum_intr(s1, 3, 7)
+        | qq_bitnum_intr(s0, 3, 6)
+        | qq_bitnum_intr(s1, 11, 5)
+        | qq_bitnum_intr(s0, 11, 4)
+        | qq_bitnum_intr(s1, 19, 3)
+        | qq_bitnum_intr(s0, 19, 2)
+        | qq_bitnum_intr(s1, 27, 1)
+        | qq_bitnum_intr(s0, 27, 0)) as u8;
+    data[6] = (qq_bitnum_intr(s1, 2, 7)
+        | qq_bitnum_intr(s0, 2, 6)
+        | qq_bitnum_intr(s1, 10, 5)
+        | qq_bitnum_intr(s0, 10, 4)
+        | qq_bitnum_intr(s1, 18, 3)
+        | qq_bitnum_intr(s0, 18, 2)
+        | qq_bitnum_intr(s1, 26, 1)
+        | qq_bitnum_intr(s0, 26, 0)) as u8;
+    data[5] = (qq_bitnum_intr(s1, 1, 7)
+        | qq_bitnum_intr(s0, 1, 6)
+        | qq_bitnum_intr(s1, 9, 5)
+        | qq_bitnum_intr(s0, 9, 4)
+        | qq_bitnum_intr(s1, 17, 3)
+        | qq_bitnum_intr(s0, 17, 2)
+        | qq_bitnum_intr(s1, 25, 1)
+        | qq_bitnum_intr(s0, 25, 0)) as u8;
+    data[4] = (qq_bitnum_intr(s1, 0, 7)
+        | qq_bitnum_intr(s0, 0, 6)
+        | qq_bitnum_intr(s1, 8, 5)
+        | qq_bitnum_intr(s0, 8, 4)
+        | qq_bitnum_intr(s1, 16, 3)
+        | qq_bitnum_intr(s0, 16, 2)
+        | qq_bitnum_intr(s1, 24, 1)
+        | qq_bitnum_intr(s0, 24, 0)) as u8;
+    data
+}
+
+fn qq_des_f(state: u32, key: &[u8; 6]) -> u32 {
+    let t1 = qq_bitnum_intl(state, 31, 0)
+        | ((state & 0xF000_0000) >> 1)
+        | qq_bitnum_intl(state, 4, 5)
+        | qq_bitnum_intl(state, 3, 6)
+        | ((state & 0x0F00_0000) >> 3)
+        | qq_bitnum_intl(state, 8, 11)
+        | qq_bitnum_intl(state, 7, 12)
+        | ((state & 0x00F0_0000) >> 5)
+        | qq_bitnum_intl(state, 12, 17)
+        | qq_bitnum_intl(state, 11, 18)
+        | ((state & 0x000F_0000) >> 7)
+        | qq_bitnum_intl(state, 16, 23);
+    let t2 = qq_bitnum_intl(state, 15, 0)
+        | ((state & 0x0000_F000) << 15)
+        | qq_bitnum_intl(state, 20, 5)
+        | qq_bitnum_intl(state, 19, 6)
+        | ((state & 0x0000_0F00) << 13)
+        | qq_bitnum_intl(state, 24, 11)
+        | qq_bitnum_intl(state, 23, 12)
+        | ((state & 0x0000_00F0) << 11)
+        | qq_bitnum_intl(state, 28, 17)
+        | qq_bitnum_intl(state, 27, 18)
+        | ((state & 0x0000_000F) << 9)
+        | qq_bitnum_intl(state, 0, 23);
+    let mut lrgstate = [
+        (t1 >> 24) as u8,
+        (t1 >> 16) as u8,
+        (t1 >> 8) as u8,
+        (t2 >> 24) as u8,
+        (t2 >> 16) as u8,
+        (t2 >> 8) as u8,
+    ];
+    for i in 0..6 {
+        lrgstate[i] ^= key[i];
+    }
+    let state_res = (QQ_DES_SBOX[0][qq_sbox_bit(lrgstate[0] >> 2)] << 28)
+        | (QQ_DES_SBOX[1][qq_sbox_bit(((lrgstate[0] & 0x03) << 4) | (lrgstate[1] >> 4))] << 24)
+        | (QQ_DES_SBOX[2][qq_sbox_bit(((lrgstate[1] & 0x0F) << 2) | (lrgstate[2] >> 6))] << 20)
+        | (QQ_DES_SBOX[3][qq_sbox_bit(lrgstate[2] & 0x3F)] << 16)
+        | (QQ_DES_SBOX[4][qq_sbox_bit(lrgstate[3] >> 2)] << 12)
+        | (QQ_DES_SBOX[5][qq_sbox_bit(((lrgstate[3] & 0x03) << 4) | (lrgstate[4] >> 4))] << 8)
+        | (QQ_DES_SBOX[6][qq_sbox_bit(((lrgstate[4] & 0x0F) << 2) | (lrgstate[5] >> 6))] << 4)
+        | QQ_DES_SBOX[7][qq_sbox_bit(lrgstate[5] & 0x3F)];
+    qq_bitnum_intl(state_res, 15, 0)
+        | qq_bitnum_intl(state_res, 6, 1)
+        | qq_bitnum_intl(state_res, 19, 2)
+        | qq_bitnum_intl(state_res, 20, 3)
+        | qq_bitnum_intl(state_res, 28, 4)
+        | qq_bitnum_intl(state_res, 11, 5)
+        | qq_bitnum_intl(state_res, 27, 6)
+        | qq_bitnum_intl(state_res, 16, 7)
+        | qq_bitnum_intl(state_res, 0, 8)
+        | qq_bitnum_intl(state_res, 14, 9)
+        | qq_bitnum_intl(state_res, 22, 10)
+        | qq_bitnum_intl(state_res, 25, 11)
+        | qq_bitnum_intl(state_res, 4, 12)
+        | qq_bitnum_intl(state_res, 17, 13)
+        | qq_bitnum_intl(state_res, 30, 14)
+        | qq_bitnum_intl(state_res, 9, 15)
+        | qq_bitnum_intl(state_res, 1, 16)
+        | qq_bitnum_intl(state_res, 7, 17)
+        | qq_bitnum_intl(state_res, 23, 18)
+        | qq_bitnum_intl(state_res, 13, 19)
+        | qq_bitnum_intl(state_res, 31, 20)
+        | qq_bitnum_intl(state_res, 26, 21)
+        | qq_bitnum_intl(state_res, 2, 22)
+        | qq_bitnum_intl(state_res, 8, 23)
+        | qq_bitnum_intl(state_res, 18, 24)
+        | qq_bitnum_intl(state_res, 12, 25)
+        | qq_bitnum_intl(state_res, 29, 26)
+        | qq_bitnum_intl(state_res, 5, 27)
+        | qq_bitnum_intl(state_res, 21, 28)
+        | qq_bitnum_intl(state_res, 10, 29)
+        | qq_bitnum_intl(state_res, 3, 30)
+        | qq_bitnum_intl(state_res, 24, 31)
+}
+
+fn qq_des_crypt_block(input: &[u8], key: &[[u8; 6]; 16]) -> [u8; 8] {
+    let (mut s0, mut s1) = qq_initial_permutation(input);
+    for idx in 0..15 {
+        let prev_s1 = s1;
+        s1 = qq_des_f(s1, &key[idx]) ^ s0;
+        s0 = prev_s1;
+    }
+    s0 = qq_des_f(s1, &key[15]) ^ s0;
+    qq_inverse_permutation(s0, s1)
+}
+
+fn qq_key_schedule(key: &[u8], decrypt: bool) -> [[u8; 6]; 16] {
+    let mut schedule = [[0u8; 6]; 16];
+    let mut c: u32 = 0;
+    let mut d: u32 = 0;
+    for i in 0..28 {
+        c += qq_bitnum(key, QQ_KEY_PERM_C[i], (31 - i) as u32);
+        d += qq_bitnum(key, QQ_KEY_PERM_D[i], (31 - i) as u32);
+    }
+    for i in 0..16 {
+        let shift = QQ_KEY_RND_SHIFT[i];
+        c = ((c << shift) | (c >> (28 - shift))) & 0xFFFF_FFF0;
+        d = ((d << shift) | (d >> (28 - shift))) & 0xFFFF_FFF0;
+        let togen = if decrypt { 15 - i } else { i };
+        for j in 0..24 {
+            schedule[togen][j / 8] |=
+                qq_bitnum_intr(c, QQ_KEY_COMPRESSION[j] as u32, (7 - (j % 8)) as u32) as u8;
+        }
+        for j in 24..48 {
+            schedule[togen][j / 8] |=
+                qq_bitnum_intr(d, (QQ_KEY_COMPRESSION[j] - 27) as u32, (7 - (j % 8)) as u32) as u8;
+        }
+    }
+    schedule
+}
+
+fn qq_decrypt_qrc_hex(hex: &str) -> Option<String> {
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = hex.as_bytes();
+    if bytes.len() < 16 || bytes.len() % 16 != 0 {
+        return None;
+    }
+    let mut cipher = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        cipher.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    if cipher.len() < 8 || cipher.len() % 8 != 0 {
+        return None;
+    }
+    let sched = [
+        qq_key_schedule(&QQ_QRC_KEY[16..24], true),
+        qq_key_schedule(&QQ_QRC_KEY[8..16], false),
+        qq_key_schedule(&QQ_QRC_KEY[0..8], true),
+    ];
+    let mut plain = Vec::with_capacity(cipher.len());
+    for block in cipher.chunks_exact(8) {
+        let b0 = qq_des_crypt_block(block, &sched[0]);
+        let b1 = qq_des_crypt_block(&b0, &sched[1]);
+        let b2 = qq_des_crypt_block(&b1, &sched[2]);
+        plain.extend_from_slice(&b2);
+    }
+    let mut decompressed = Vec::new();
+    if ZlibDecoder::new(plain.as_slice())
+        .take(2_000_001)
+        .read_to_end(&mut decompressed)
+        .is_ok()
+        && !decompressed.is_empty()
+    {
+        return Some(String::from_utf8_lossy(&decompressed).into_owned());
+    }
+    decompressed.clear();
+    if DeflateDecoder::new(plain.as_slice())
+        .take(2_000_001)
+        .read_to_end(&mut decompressed)
+        .is_ok()
+        && !decompressed.is_empty()
+    {
+        return Some(String::from_utf8_lossy(&decompressed).into_owned());
+    }
+    None
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Normalize a QQ lyric payload (QRC text, QrcInfos XML, encrypted hex, or
+/// base64) into parseable lyric text. Mirrors LyricsPlus `processLyric`.
+fn process_qq_lyric_content(content: &str) -> Option<String> {
+    let content = content.trim();
+    if content.is_empty() {
+        return None;
+    }
+    if content.contains("<QrcInfos>") {
+        let marker = "LyricContent=\"";
+        let start = content.find(marker)? + marker.len();
+        let rest = &content[start..];
+        let end = rest.find('"')?;
+        return Some(xml_unescape(&rest[..end]));
+    }
+    if content.starts_with('[') {
+        return Some(content.to_owned());
+    }
+    if content.len() % 2 == 0 && content.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Some(decrypted) = qq_decrypt_qrc_hex(content) {
+            return Some(decrypted);
+        }
+    }
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(content))
+    {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') || trimmed.contains("<QrcInfos>") {
+            return process_qq_lyric_content(&text).or(Some(text));
+        }
+        if trimmed.len() % 2 == 0
+            && !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if let Some(decrypted) = qq_decrypt_qrc_hex(trimmed) {
+                return Some(decrypted);
+            }
+        }
+        return Some(text);
+    }
+    Some(content.to_owned())
 }
 
 pub async fn fetch_qqmusic(
@@ -3852,10 +5979,17 @@ pub async fn fetch_qqmusic(
                     "param": {
                         "songMID": songmid,
                         "songID": songid.unwrap_or(0),
-                        "qrc": 0,
-                        "trans": 1,
+                        "crypt": 1,
+                        "ct": 11,
+                        "cv": 20090008,
+                        "lrc_t": 0,
+                        "qrc": 1,
+                        "qrc_t": 0,
                         "roma": 1,
-                        "crypt": 0
+                        "roma_t": 0,
+                        "trans": 1,
+                        "trans_t": 0,
+                        "type": 1
                     }
                 }
             });
@@ -3876,24 +6010,56 @@ pub async fn fetch_qqmusic(
                 data.is_object().then(|| data.clone())
             };
             let (fcg_opt, musicu_opt) = tokio::join!(fcg_fut, musicu_fut);
+            let mut alternatives = Vec::new();
+            // Richsync first: word-timed QRC from musicu (`qrc` field, else
+            // `lyric`), hex-decrypted + decompressed when encrypted
+            // (LyricsPlus flow). Falls through to the LRC paths below.
+            let qrc_raw = musicu_opt.as_ref().and_then(|data| {
+                let content = data["qrc"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| data["lyric"].as_str().filter(|s| !s.is_empty()))?;
+                process_qq_lyric_content(content)
+            });
+            if let Some(raw) = qrc_raw {
+                let mut parsed = one(
+                    "qqmusic",
+                    &raw,
+                    song_title.as_deref().or(Some(&query.title)),
+                    Some(&query.artist),
+                    song_album.as_deref().or(query.album.as_deref()),
+                );
+                if let Some(mut item) = parsed.pop()
+                    && (item.sync_type == "richsync" || item.sync_type == "wordsync")
+                {
+                    item.source_url = format!("https://y.qq.com/n/ryqq/songDetail/{songmid}");
+                    item.metadata
+                        .insert("songmid".into(), Value::String(songmid.clone()));
+                    item.metadata.insert("qrc".into(), Value::Bool(true));
+                    if let Some(id) = songid {
+                        item.metadata.insert("songid".into(), Value::from(id));
+                    }
+                    alternatives.push(item);
+                }
+            }
             let payload = fcg_opt
                 .filter(|p| p["lyric"].as_str().is_some_and(|s| !s.is_empty()))
                 .or(musicu_opt)
                 .unwrap_or(Value::Null);
-            let mut alternatives = Vec::new();
             for (field, provider_name) in [
                 ("lyric", "qqmusic"),
                 ("trans", "qqmusic-translation"),
                 ("roma", "qqmusic-romanization"),
             ] {
+                // QRC already produced the timed original; skip the plain
+                // lyric duplicate (translation/romanization still kept).
+                if field == "lyric" && !alternatives.is_empty() {
+                    continue;
+                }
                 if let Some(encoded) = payload[field].as_str().filter(|s| !s.is_empty()) {
-                    let decoded = base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(encoded));
-                    let Ok(raw_bytes) = decoded else {
+                    let Some(raw) = process_qq_lyric_content(encoded) else {
                         continue;
                     };
-                    let raw = String::from_utf8_lossy(&raw_bytes);
                     let mut parsed = one(
                         provider_name,
                         &raw,
@@ -3912,6 +6078,27 @@ pub async fn fetch_qqmusic(
                     }
                 }
             }
+            // Keyless AMLL fallback by QQ mid when neither QRC nor LRC
+            // produced anything for this candidate.
+            if alternatives.is_empty()
+                && let Some(ttml) = fetch_amll_ttml(&client, "qq-lyrics", &songmid).await
+            {
+                let mut parsed = one(
+                    "qqmusic",
+                    &ttml,
+                    song_title.as_deref().or(Some(&query.title)),
+                    Some(&query.artist),
+                    song_album.as_deref().or(query.album.as_deref()),
+                );
+                for mut item in parsed.drain(..) {
+                    item.source_url = amll_ttml_url("qq-lyrics", &songmid);
+                    item.metadata
+                        .insert("songmid".into(), Value::String(songmid.clone()));
+                    item.metadata
+                        .insert("aggregator".into(), Value::String("amll-ttml-db".into()));
+                    alternatives.push(item);
+                }
+            }
             (idx, alternatives)
         });
     }
@@ -3924,11 +6111,13 @@ pub async fn fetch_qqmusic(
         }
     }
     ranked.sort_by_key(|(idx, _)| *idx);
+    // Keep the two best-ranked candidates (already fetched in parallel);
+    // identical texts merge downstream in `deduplicate`.
     Ok(ranked
         .into_iter()
-        .next()
-        .map(|(_, alts)| alts)
-        .unwrap_or_default())
+        .take(2)
+        .flat_map(|(_, alts)| alts)
+        .collect())
 }
 
 const MAX_PROVIDER_BODY: usize = 2_000_000;
@@ -4125,7 +6314,8 @@ pub fn to_ttml(lyrics: &ParsedLyrics, sync_type: &str, source_format: &str) -> S
                 })
                 .or_else(|| {
                     line.words.last().and_then(|w| {
-                        let abs = if source_format == "qrc" && w.start_ms < start_ms {
+                        let abs = if matches!(source_format, "qrc" | "krc") && w.start_ms < start_ms
+                        {
                             w.end_ms.map(|e| start_ms.saturating_add(e))
                         } else {
                             w.end_ms
@@ -4157,15 +6347,16 @@ pub fn to_ttml(lyrics: &ParsedLyrics, sync_type: &str, source_format: &str) -> S
                 if w_idx > 0 {
                     xml.push(' ');
                 }
-                let abs_start = if source_format == "qrc" && word.start_ms < line_start {
-                    line_start.saturating_add(word.start_ms)
-                } else {
-                    word.start_ms
-                };
+                let abs_start =
+                    if matches!(source_format, "qrc" | "krc") && word.start_ms < line_start {
+                        line_start.saturating_add(word.start_ms)
+                    } else {
+                        word.start_ms
+                    };
                 let abs_end = word
                     .end_ms
                     .map(|end| {
-                        if source_format == "qrc" && word.start_ms < line_start {
+                        if matches!(source_format, "qrc" | "krc") && word.start_ms < line_start {
                             line_start.saturating_add(end)
                         } else {
                             end
@@ -4173,7 +6364,8 @@ pub fn to_ttml(lyrics: &ParsedLyrics, sync_type: &str, source_format: &str) -> S
                     })
                     .or_else(|| {
                         line.words.get(w_idx + 1).map(|next| {
-                            if source_format == "qrc" && next.start_ms < line_start {
+                            if matches!(source_format, "qrc" | "krc") && next.start_ms < line_start
+                            {
                                 line_start.saturating_add(next.start_ms)
                             } else {
                                 next.start_ms
@@ -4285,16 +6477,28 @@ fn license_for(provider: &str) -> &'static str {
             "lrc.red states API access; lyric-specific redistribution/training terms not established"
         }
         "azlyrics" => "copyrighted lyrics; access and redistribution restrictions apply",
+        "lyrics.ovh" => {
+            "lyrics.ovh aggregates Musixmatch/community text; upstream terms apply, rights unverified"
+        }
         "qqmusic" | "qqmusic-translation" | "qqmusic-romanization" => {
             "QQ Music terms apply; redistribution/training rights not established"
         }
         "lrclib" => {
             "service is open/free; individual lyric rights and attribution remain with contributors"
         }
+        "spotify" => {
+            "AMLL TTML Database (CC0) community timing; Spotify/Musixmatch lyric rights remain with rights holders"
+        }
+        "deezer" => {
+            "Deezer terms apply; licence/copyright metadata retained per track, redistribution rights unverified"
+        }
         "binimum" => {
             "source record/license metadata must be checked; no blanket redistribution/training grant"
         }
         "unison" => "Unison license and attribution vary by contribution; preserve record metadata",
+        "apple music" => {
+            "Apple Music terms apply; lyrics are Apple/Musixmatch content, redistribution/training rights unverified"
+        }
         _ => "upstream terms apply; redistribution and ML training rights unverified",
     }
 }
@@ -4305,9 +6509,13 @@ pub fn provider_url(provider: &str) -> &'static str {
         "binimum" => "https://lyrics-api.binimum.org/",
         "lrc.red" => "https://lrc.red/",
         "unison" => "https://unison.betterlyrics.org/",
+        "apple music" => "https://music.apple.com/",
         "youtube music" => "https://music.youtube.com/",
+        "spotify" => "https://open.spotify.com/",
+        "deezer" => "https://www.deezer.com/",
         "qqmusic" | "qqmusic-translation" | "qqmusic-romanization" => "https://y.qq.com/",
         "azlyrics" => "https://www.azlyrics.com/",
+        "lyrics.ovh" => "https://lyrics.ovh/",
         _ => "",
     }
 }
@@ -4503,6 +6711,49 @@ pub fn parse(raw: &str) -> Option<(&'static str, &'static str, Vec<LyricLine>)> 
     }
     if let Some(parsed) = parse_lyricsfile_yaml(trimmed) {
         return Some(parsed);
+    }
+    // KuGou KRC: same `[start,duration]` line headers as QRC but word tags
+    // use `<offset,duration,0>` instead of `(offset,duration,0)`.
+    if QRC_LINE.is_match(trimmed) && KRC_WORD.is_match(trimmed) && !QRC_WORD.is_match(trimmed) {
+        let mut lines = Vec::new();
+        for capture in QRC_LINE.captures_iter(trimmed) {
+            let start_ms = capture.get(1)?.as_str().parse::<u64>().ok()?;
+            let content = capture.get(3)?.as_str();
+            let words = KRC_WORD
+                .captures_iter(content)
+                .filter_map(|word| {
+                    let tag = word.get(0)?;
+                    let relative = word.get(1)?.as_str().parse::<u64>().ok()?;
+                    let next = KRC_WORD
+                        .find_at(content, tag.end())
+                        .map(|m| m.start())
+                        .unwrap_or(content.len());
+                    let text = content[tag.end()..next].trim();
+                    let duration = word.get(2)?.as_str().parse::<u64>().ok()?;
+                    (!text.is_empty()).then(|| LyricWord {
+                        start_ms: relative,
+                        end_ms: Some(relative.saturating_add(duration)),
+                        speaker: None,
+                        is_background: false,
+                        text: text.to_owned(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let text = KRC_WORD.replace_all(content, "").to_string();
+            if !text.trim().is_empty() {
+                lines.push(LyricLine {
+                    start_ms: Some(start_ms),
+                    end_ms: Some(
+                        start_ms.saturating_add(capture.get(2)?.as_str().parse::<u64>().ok()?),
+                    ),
+                    speaker: None,
+                    is_background: false,
+                    text: text.trim().to_owned(),
+                    words,
+                });
+            }
+        }
+        return (!lines.is_empty()).then_some(("krc", "richsync", lines));
     }
     if QRC_LINE.is_match(trimmed) {
         let mut lines = Vec::new();
@@ -4815,6 +7066,344 @@ pub fn parse_clock(value: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "live Apple Music network probe; run with --ignored"]
+    async fn apple_music_live_token_scrape() {
+        let client = http_client().expect("http client");
+        let token = apple_web_token(&client).await.expect("web token scraped");
+        assert_eq!(jwt_kid(&token).as_deref(), Some("WebPlayKid"));
+        let query = LyricsQuery {
+            title: "Blinding Lights".into(),
+            artist: "The Weeknd".into(),
+            ..Default::default()
+        };
+        let song = apple_resolve_song(&client, &token, &query)
+            .await
+            .expect("catalog song resolved live");
+        assert!(!song["id"].as_str().unwrap_or_default().is_empty());
+        // Without VEY_APPLE_MUSIC_USER_TOKEN the lyrics call 404s by design;
+        // with a subscriber token this returns timed TTML alternatives.
+        let alts = fetch_apple_music(&client, &query)
+            .await
+            .expect("apple fetch does not error");
+        for alt in &alts {
+            assert_eq!(alt.provider, "apple music");
+            assert_ne!(alt.sync_type, "plain");
+        }
+    }
+
+    #[test]
+    fn jwt_kid_and_expiry_parse() {
+        use base64::Engine;
+        let enc = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.as_bytes());
+        let live = format!(
+            "{}.{}.sig",
+            enc(r#"{"kid":"WebPlayerKid","typ":"JWT"}"#),
+            enc(r#"{"exp":4102444800}"#)
+        );
+        assert_eq!(jwt_kid(&live).as_deref(), Some("WebPlayerKid"));
+        assert!(jwt_expiry(&live).is_some());
+        let dead = format!(
+            "{}.{}.sig",
+            enc(r#"{"kid":"WebPlayerKid"}"#),
+            enc(r#"{"exp":1}"#)
+        );
+        assert!(jwt_expiry(&dead).is_none());
+        assert!(jwt_expiry("not-a-jwt").is_none());
+    }
+
+    #[test]
+    fn apple_ttml_extracted_from_amp_payload() {
+        let body = serde_json::json!({
+            "data": [{"attributes": {"ttml": "<tt><body><p>la</p></body></tt>"}}]
+        });
+        assert_eq!(
+            apple_ttml_from_payload(&body).as_deref(),
+            Some("<tt><body><p>la</p></body></tt>")
+        );
+        let localized = serde_json::json!({
+            "data": [{"attributes": {"ttmlLocalizations": "<tt>loc</tt>"}}]
+        });
+        assert_eq!(
+            apple_ttml_from_payload(&localized).as_deref(),
+            Some("<tt>loc</tt>")
+        );
+        let empty = serde_json::json!({"data": [{"attributes": {}}]});
+        assert!(apple_ttml_from_payload(&empty).is_none());
+        let plain = serde_json::json!({"data": [{"attributes": {"ttml": "not xml"}}]});
+        assert!(apple_ttml_from_payload(&plain).is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "live KuGou network probe; run with --ignored"]
+    async fn kugou_live_krc_probe() {
+        let client = http_client().expect("http client");
+        let query = LyricsQuery {
+            title: "Blinding Lights".into(),
+            artist: "The Weeknd".into(),
+            ..Default::default()
+        };
+        let alts = fetch_kugou(&client, &query).await.expect("kugou fetch");
+        eprintln!("DEBUG kugou alts={}", alts.len());
+        for alt in &alts {
+            let lines = alt.lyrics.as_ref().map(|l| l.lines.len()).unwrap_or(0);
+            let words = alt
+                .lyrics
+                .as_ref()
+                .map(|l| l.lines.iter().filter(|line| !line.words.is_empty()).count())
+                .unwrap_or(0);
+            eprintln!(
+                "DEBUG alt sync={} lines={lines} wordLines={words} url={}",
+                alt.sync_type, alt.source_url
+            );
+        }
+        assert!(!alts.is_empty(), "kugou returns raw alternatives");
+    }
+
+    #[test]
+    fn kugou_krc_decrypts_and_parses_to_richsync() {
+        use base64::Engine;
+        // Real captured KuGou download payload (Blinding Lights): base64 of
+        // `krc1` + XOR-obfuscated zlib stream.
+        let b64 = include_str!("../tests/fixtures/kugou_blinding_lights_krc_b64.txt").trim();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("fixture base64 decodes");
+        assert!(bytes.starts_with(b"krc1"));
+        let text = decrypt_kugou_krc(&bytes).expect("krc decrypts");
+        assert!(
+            text.contains("[ti:"),
+            "expected KRC text, got: {}",
+            &text[..64.min(text.len())]
+        );
+        let items = one(
+            "kugou",
+            &text,
+            Some("Blinding Lights"),
+            Some("The Weeknd"),
+            None,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].sync_type, "richsync");
+        assert_eq!(items[0].metadata["source_format"], "krc");
+        let lines = &items[0].lyrics.as_ref().unwrap().lines;
+        assert!(
+            lines.iter().any(|l| !l.words.is_empty()),
+            "word timings present"
+        );
+        // TTML conversion must absolutize line-relative word offsets.
+        let reparsed = parse(&items[0].ttml).expect("ttml reparses");
+        assert!(reparsed.2.iter().any(|l| !l.words.is_empty()));
+    }
+
+    #[test]
+    fn krc_synthetic_lines_parse() {
+        let raw = "[1000,2000]<0,500,0>Hello<500,700,0> world\n[4000,1000]<0,1000,0>Again";
+        let (format, sync, lines) = parse(raw).expect("krc parses");
+        assert_eq!(format, "krc");
+        assert_eq!(sync, "richsync");
+        assert_eq!(lines[0].start_ms, Some(1000));
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[1].text, "world");
+        assert_eq!(lines[0].words[1].start_ms, 500);
+    }
+
+    #[test]
+    fn qq_qrc_hex_decrypts_and_parses_to_richsync() {
+        // Real captured musicu payload (Blinding Lights, mid 000th8ka2NdnID):
+        // hex 3DES ciphertext over zlibbed QRC text.
+        let hex = include_str!("../tests/fixtures/qq_blinding_lights_qrc_hex.txt").trim();
+        let decrypted = qq_decrypt_qrc_hex(hex).expect("fixture decrypts");
+        assert!(
+            decrypted.contains("<QrcInfos>"),
+            "expected QrcInfos XML, got: {}",
+            &decrypted[..64.min(decrypted.len())]
+        );
+        let processed = process_qq_lyric_content(&decrypted).expect("xml unwraps");
+        assert!(
+            processed.starts_with('['),
+            "expected raw QRC text after unwrap"
+        );
+        let items = one(
+            "qqmusic",
+            &processed,
+            Some("Blinding Lights"),
+            Some("The Weeknd"),
+            None,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].sync_type, "richsync");
+        let lines = &items[0].lyrics.as_ref().unwrap().lines;
+        assert!(!lines.is_empty());
+        assert!(
+            lines.iter().any(|l| !l.words.is_empty()),
+            "word timings present"
+        );
+    }
+
+    #[test]
+    fn deezer_word_by_word_lines_parse_with_timings() {
+        let lyrics = serde_json::json!({
+            "synchronizedWordByWordLines": [{
+                "start": 1000, "end": 3000,
+                "words": [
+                    {"start": 1000, "end": 1500, "word": "Hello"},
+                    {"start": 1500, "end": 3000, "word": "world"}
+                ]
+            }],
+            "writers": "Writer One, Writer Two"
+        });
+        let (parsed, sync) = parse_deezer_lyrics(&lyrics, Some("Song"), Some("Artist"), None)
+            .expect("word-by-word lyrics parse");
+        assert_eq!(sync, "wordsync");
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].start_ms, Some(1000));
+        assert_eq!(parsed.lines[0].end_ms, Some(3000));
+        assert_eq!(parsed.lines[0].text, "Hello world");
+        assert_eq!(parsed.lines[0].words.len(), 2);
+        assert_eq!(parsed.lines[0].words[0].text, "Hello ");
+        assert_eq!(parsed.lines[0].words[1].text, "world");
+        assert_eq!(parsed.lines[0].words[1].start_ms, 1500);
+    }
+
+    #[test]
+    fn deezer_synced_lines_and_plain_text_fallbacks() {
+        let synced = serde_json::json!({
+            "synchronizedLines": [
+                {"milliseconds": 2000, "duration": 1500, "line": "First line"},
+                {"milliseconds": 4000, "duration": 1000, "line": "Second line"}
+            ]
+        });
+        let (parsed, sync) =
+            parse_deezer_lyrics(&synced, None, None, None).expect("synced lines parse");
+        assert_eq!(sync, "synced");
+        assert_eq!(parsed.lines[0].start_ms, Some(2000));
+        assert_eq!(parsed.lines[0].end_ms, Some(3500));
+        assert_eq!(parsed.lines[1].text, "Second line");
+
+        let plain = serde_json::json!({"text": "La la\n\nLa la la"});
+        let (parsed, sync) =
+            parse_deezer_lyrics(&plain, None, None, None).expect("plain text parses");
+        assert_eq!(sync, "plain");
+        assert_eq!(parsed.lines.len(), 2);
+
+        let empty = serde_json::json!({});
+        assert!(parse_deezer_lyrics(&empty, None, None, None).is_none());
+    }
+
+    #[test]
+    fn amll_ttml_url_points_at_raw_github_by_platform_id() {
+        assert_eq!(
+            amll_ttml_url("am-lyrics", "1488408568"),
+            "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/refs/heads/main/am-lyrics/1488408568.ttml"
+        );
+        assert_eq!(
+            amll_ttml_url("spotify-lyrics", "0VjIjW4GlUZAMYd2vXMi3b"),
+            "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/refs/heads/main/spotify-lyrics/0VjIjW4GlUZAMYd2vXMi3b.ttml"
+        );
+    }
+
+    #[test]
+    fn apple_ttml_payload_parses_to_timed_alternative() {
+        let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="1.000s" end="3.000s"><span begin="1.000s" end="1.500s">Hello</span><span begin="1.500s" end="3.000s"> world</span></p></div></body></tt>"#;
+        let body = serde_json::json!({"data": [{"attributes": {"ttml": ttml}}]});
+        let extracted = apple_ttml_from_payload(&body).expect("ttml extracted");
+        let items = one(
+            "apple music",
+            &extracted,
+            Some("Song"),
+            Some("Artist"),
+            None,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].provider, "apple music");
+        assert!(
+            items[0].sync_type == "richsync" || items[0].sync_type == "wordsync",
+            "expected timed sync, got {}",
+            items[0].sync_type
+        );
+        let lines = &items[0].lyrics.as_ref().unwrap().lines;
+        assert_eq!(lines[0].start_ms, Some(1000));
+        assert!(!lines[0].words.is_empty());
+    }
+
+    #[test]
+    fn apple_best_match_prefers_lyrics_enabled_exact_match() {
+        let query = LyricsQuery {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            duration_ms: Some(200_000),
+            ..Default::default()
+        };
+        let song = |id: &str, artist: &str, ms: u64, has_lyrics: bool| {
+            serde_json::json!({
+                "id": id,
+                "attributes": {
+                    "name": "Song",
+                    "artistName": artist,
+                    "durationInMillis": ms,
+                    "hasLyrics": has_lyrics,
+                }
+            })
+        };
+        let songs = vec![
+            song("1", "Other Artist", 200_000, true),
+            song("2", "Artist", 200_000, false),
+            song("3", "Artist", 205_000, true),
+        ];
+        let best = apple_best_match(&songs, &query).expect("a match exists");
+        assert_eq!(best["id"].as_str(), Some("3"));
+    }
+
+    #[test]
+    fn identity_title_strips_cosmetic_segments_but_keeps_version_tokens() {
+        assert_eq!(identity_title("Song (feat. Guest)"), "Song ");
+        assert_eq!(identity_title("Song (Remastered 2011)"), "Song ");
+        assert_eq!(identity_title("Song (1987)"), "Song ");
+        assert_eq!(identity_title("Song - 2016 Remaster"), "Song");
+        assert_eq!(identity_title("Song (Live)"), "Song (Live)");
+        assert_eq!(identity_title("Song (Acoustic)"), "Song (Acoustic)");
+        assert_eq!(identity_title("Plain Title"), "Plain Title");
+    }
+
+    #[test]
+    fn remaster_claimed_title_matches_studio_query_but_live_does_not() {
+        let query = LyricsQuery {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        };
+        let meta = TrackMeta::default();
+        let remaster = one(
+            "lrclib",
+            "la la la la",
+            Some("Song (Remastered 2011)"),
+            Some("Artist"),
+            None,
+        )
+        .pop()
+        .unwrap();
+        assert!(alternative_matches_track(&remaster, &query, &meta));
+        let live = one(
+            "lrclib",
+            "la la la la",
+            Some("Song (Live)"),
+            Some("Artist"),
+            None,
+        )
+        .pop()
+        .unwrap();
+        assert!(!alternative_matches_track(&live, &query, &meta));
+    }
+
+    #[test]
+    fn path_segment_encoding_escapes_spaces_and_slashes() {
+        assert_eq!(encode_path_segment("Rick Astley"), "Rick%20Astley");
+        assert_eq!(encode_path_segment("AC/DC"), "AC%2FDC");
+        assert_eq!(encode_path_segment("Beyoncé"), "Beyonc%C3%A9");
+        assert_eq!(encode_path_segment("a.b-c_d~e"), "a.b-c_d~e");
+    }
+
     #[test]
     fn preserves_provider_variants_and_word_timing() {
         let result = one(
@@ -4883,11 +7472,75 @@ mod tests {
     }
 
     #[test]
-    fn dedup_does_not_merge_word_timing_variants() {
+    fn dedup_does_not_merge_word_timing_variants_across_providers() {
+        // Same text from *different* providers stays separate in full mode:
+        // de-duplication is per provider (alternatives are grouped by
+        // provider downstream), only within-provider timing variants merge.
         let mut results = one("lrclib", "[00:01.00]Hello", None, None, None);
         results.extend(one("unison", "[00:01.00]<00:01.20>Hello", None, None, None));
         deduplicate(&mut results, true);
         assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn dedup_full_mode_merges_same_text_with_different_timings() {
+        // Same normalized text, different line timings / word spans, same
+        // provider: full mode must collapse to one (the word-timed variant).
+        let mut results = one(
+            "lrclib",
+            "[00:01.00]Hello world\n[00:05.00]Second line",
+            None,
+            None,
+            None,
+        );
+        results.extend(one(
+            "lrclib",
+            "[00:02.00]<00:02.10>Hello <00:02.60>world\n[00:07.00]Second line",
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(results.len(), 2);
+        deduplicate(&mut results, true);
+        assert_eq!(results.len(), 1);
+        let lines = &results[0].lyrics.as_ref().unwrap().lines;
+        assert!(
+            lines.iter().any(|line| !line.words.is_empty()),
+            "word-timed variant kept"
+        );
+        assert_eq!(
+            results[0].metadata["duplicate_count"]
+                .as_u64()
+                .unwrap_or_default(),
+            2
+        );
+    }
+
+    #[test]
+    fn dedup_keeps_best_variant_regardless_of_input_order() {
+        // Plain variant first, word-timed second: the word-timed one wins
+        // even though the plain one arrived first (richness beats position
+        // only within the same provider+text group).
+        let mut results = one("lrclib", "Hello world", None, None, None);
+        results.extend(one(
+            "lrclib",
+            "[00:02.00]<00:02.10>Hello <00:02.60>world",
+            None,
+            None,
+            None,
+        ));
+        deduplicate(&mut results, true);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].sync_type, "wordsync");
+        assert!(
+            results[0]
+                .lyrics
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .any(|line| !line.words.is_empty())
+        );
     }
 
     #[test]
@@ -5109,6 +7762,29 @@ lines:
             Some("https://is1.mzstatic.com/image/thumb/x/1000x1000bb.jpg")
         );
         assert_eq!(meta2.genres, vec!["Pop"]);
+    }
+
+    #[test]
+    fn clean_metadata_flattens_submitter_keeping_key_id() {
+        let mut item = one(
+            "unison",
+            "[00:01.00]line",
+            Some("Song"),
+            Some("Artist"),
+            None,
+        )
+        .pop()
+        .unwrap();
+        item.metadata.insert(
+            "submitter".into(),
+            serde_json::json!({"displayName": "boidu", "keyId": "deadbeef42"}),
+        );
+        clean_alternative_metadata(&mut item);
+        assert_eq!(item.metadata["submitter"], Value::String("boidu".into()));
+        assert_eq!(
+            item.metadata["submitter_key_id"],
+            Value::String("deadbeef42".into())
+        );
     }
 
     #[test]
@@ -5475,6 +8151,60 @@ lines:
         // Provider reference URL preserved and candidate timing verbatim.
         assert_eq!(kugou.source_url, "https://example.invalid/kugou/song");
         assert_eq!(kugou.lyrics.as_ref().unwrap().lines[0].start_ms, Some(1000));
+    }
+
+    #[test]
+    fn lrclib_record_alternatives_emit_one_per_distinct_text() {
+        let query = LyricsQuery {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            full: true,
+            ..Default::default()
+        };
+        let yaml = "version: '1.0'\nmetadata:\n  title: Song\n  artist: Artist\n  language: en\nlines:\n- text: Hello world\n  start_ms: 1000\n  end_ms: 3000\n  words:\n  - text: 'Hello '\n    start_ms: 1000\n  - text: world\n    start_ms: 1500\n";
+        let record = serde_json::json!({
+            "id": 42,
+            "trackName": "Song",
+            "artistName": "Artist",
+            "lyricsfile": yaml,
+            "syncedLyrics": "[00:01.00]Hello world",
+            "plainLyrics": "Hello world",
+        });
+        let alts = lrclib_record_alternatives(&record, &query);
+        assert_eq!(alts.len(), 1, "same text in all fields yields one");
+        assert_eq!(alts[0].sync_type, "richsync");
+
+        // Distinct synced text (different words) is a genuine alternative.
+        let record2 = serde_json::json!({
+            "id": 43,
+            "trackName": "Song",
+            "artistName": "Artist",
+            "syncedLyrics": "[00:01.00]Line one\n[00:05.00]Line two",
+            "plainLyrics": "Completely different words here",
+        });
+        let alts2 = lrclib_record_alternatives(&record2, &query);
+        assert_eq!(alts2.len(), 2);
+    }
+
+    #[test]
+    fn candidate_validation_no_reference_dedups_by_provider_and_text() {
+        let (query, meta) = query_meta();
+        // No candidate matches the query identity, so there is no reference;
+        // the pass-through must still collapse same-provider duplicates
+        // (keeping the highest-priority/first of each group).
+        let mut alts = vec![
+            cand("kugou", "Other Song", "Other Artist", "[00:01.00]one two"),
+            cand("kugou", "Other Song", "Other Artist", "[00:09.00]one two"),
+            cand("lrclib", "Other Song", "Other Artist", "[00:01.00]one two"),
+        ];
+        apply_candidate_validation(&mut alts, &query, &meta);
+        assert_eq!(alts.len(), 2);
+        assert_eq!(alts.iter().filter(|a| a.provider == "kugou").count(), 1);
+        assert!(
+            alts.iter()
+                .all(|a| a.metadata["verified"] == false
+                    && !a.metadata.contains_key("word_accuracy"))
+        );
     }
 
     #[test]
