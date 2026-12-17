@@ -1,0 +1,11 @@
+add_library(lrc_ttml STATIC src/ttml.c)
+add_library(lrc::ttml ALIAS lrc_ttml)
+target_include_directories(lrc_ttml PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(lrc_ttml PUBLIC lrc::model)
+vey_apply_c_flags(lrc_ttml)
+
+if(VEY_C_TESTS)
+  add_executable(test_lrc_ttml tests/test_ttml.c)
+  target_link_libraries(test_lrc_ttml PRIVATE lrc_ttml)
+  add_test(NAME test_lrc_ttml COMMAND test_lrc_ttml)
+endif()

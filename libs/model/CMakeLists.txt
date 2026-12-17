@@ -1,0 +1,5 @@
+add_library(lrc_model STATIC src/model.c)
+add_library(lrc::model ALIAS lrc_model)
+target_include_directories(lrc_model PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(lrc_model PUBLIC vey::fw_core)
+vey_apply_c_flags(lrc_model)
